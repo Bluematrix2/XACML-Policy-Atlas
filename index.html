@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self';
-                 script-src 'self' 'unsafe-inline' https://statistics.puschmann.io;
+                 script-src 'self' https://statistics.puschmann.io;
                  style-src 'self' 'unsafe-inline';
                  connect-src 'self' https://statistics.puschmann.io;
                  object-src 'none';
@@ -77,98 +77,81 @@
   <link rel="stylesheet" href="css/node-editor.css">
   <link rel="stylesheet" href="css/simulator.css">
   <!-- Anti-flash: set theme before CSS renders -->
-  <script>
-    (function() {
-      var saved = sessionStorage.getItem('xacml-theme');
-      var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      var theme = saved || (prefersDark ? 'dark' : 'light');
-      document.documentElement.setAttribute('data-theme', theme);
-    })();
-  </script>
-  <!-- Anti-flash: set lang before first render -->
-  <script>
-    (function() {
-      var saved = sessionStorage.getItem('xacml-lang');
-      var browser = (navigator.language || 'de').slice(0, 2).toLowerCase();
-      var supported = ['de', 'en'];
-      var lang = saved || (supported.includes(browser) ? browser : 'de');
-      document.documentElement.lang = lang;
-    })();
-  </script>
+  <script src="js/boot.js"></script>
   <!-- data-exclude-hash: Share-Links (#ne=…) enthalten die komplette Policy und dürfen nicht in die Statistik -->
   <script defer src="https://statistics.puschmann.io/script.js" data-website-id="42e00316-644f-4b96-b388-e271b095351a" data-exclude-hash="true"></script>
 </head>
 <body>
 
 <header>
-  <h1><a href="/" onclick="event.preventDefault();App.switchTab('viz')" class="header-title-link">&#x1F510; XACML Policy Atlas – Build, Explore &amp; Validate</a></h1>
+  <h1><a href="/" data-app="switchTab" data-arg="viz" class="header-title-link">&#x1F510; XACML Policy Atlas – Build, Explore &amp; Validate</a></h1>
     <div class="header-notices">
     <span class="header-notice" data-i18n="hdr.notice.edu">&#x26A0;&#xFE0F; For educational purposes only. Use at your own risk.</span>
     <span class="header-notice" data-i18n="hdr.notice.privacy">&#x1F512; All data is processed locally in your browser and is never uploaded.</span>
   </div>
-  <button class="hbtn hbtn-example" id="example-btn" onclick="App.loadExample()"
+  <button class="hbtn hbtn-example" id="example-btn" data-app="loadExample"
           data-i18n-title="hdr.example.title" title="Beispiel-Policy laden (Physician Access)"><span data-i18n="hdr.example.btn">&#x25B6; Beispiel laden</span></button>
-  <button class="hbtn" id="csv-btn" onclick="App.triggerCSV()" title="Keine Mapping-Tabelle geladen"><span data-i18n="hdr.csv.btn">&#x1F4C4; Mapping-CSV laden</span><span class="mapping-status-dot" id="mappingStatusDot" data-state="none"></span></button>
-  <input type="file" id="csv-input" accept=".csv" style="display:none" onchange="App.loadCSV(this)">
-  <button class="hbtn" id="enf-btn" onclick="App.triggerEnforcement()"><span data-i18n="hdr.enf.btn">&#x1F4CA; Enforcement-CSV</span></button>
-  <input type="file" id="enf-input" accept=".csv" style="display:none" onchange="App.loadEnforcement(this)">
+  <button class="hbtn" id="csv-btn" data-app="triggerCSV" title="Keine Mapping-Tabelle geladen"><span data-i18n="hdr.csv.btn">&#x1F4C4; Mapping-CSV laden</span><span class="mapping-status-dot" id="mappingStatusDot" data-state="none"></span></button>
+  <input type="file" id="csv-input" accept=".csv" style="display:none" data-app-change="loadCSV">
+  <button class="hbtn" id="enf-btn" data-app="triggerEnforcement"><span data-i18n="hdr.enf.btn">&#x1F4CA; Enforcement-CSV</span></button>
+  <input type="file" id="enf-input" accept=".csv" style="display:none" data-app-change="loadEnforcement">
   <div class="lang-switcher">
-    <button class="lang-btn active" data-lang="de" onclick="App.setLang('de')">DE</button>
-    <button class="lang-btn" data-lang="en" onclick="App.setLang('en')">EN</button>
+    <button class="lang-btn active" data-lang="de" data-app="setLang" data-arg="de">DE</button>
+    <button class="lang-btn" data-lang="en" data-app="setLang" data-arg="en">EN</button>
   </div>
-  <button class="hbtn theme-toggle" id="theme-toggle" onclick="App.toggleTheme()" aria-label="Design: Hell (wechseln zu Dunkel)">&#x2600;&#xFE0F;</button>
+  <button class="hbtn theme-toggle" id="theme-toggle" data-app="toggleTheme" aria-label="Design: Hell (wechseln zu Dunkel)">&#x2600;&#xFE0F;</button>
 
 </header>
 
 <div class="tab-nav" role="tablist">
-  <button class="tab-btn active" id="tab-viz" role="tab" aria-selected="true" aria-controls="layout-viz" onclick="App.switchTab('viz')" data-i18n="tab.viz">&#x1F4CA; Visualisierung</button>
-  <button class="tab-btn" id="tab-creator" role="tab" aria-selected="false" aria-controls="layout-creator" onclick="App.switchTab('creator')"><span data-i18n="tab.creator">&#x1F6E0;&#xFE0F; Creator</span> <span class="alpha-badge">ALPHA</span></button>
-  <button class="tab-btn" id="tab-guide" role="tab" aria-selected="false" aria-controls="layout-guide" onclick="App.switchTab('guide')" data-i18n="tab.guide">&#x1F4D6; XACML verstehen</button>
-  <button class="tab-btn" id="tab-kb" role="tab" aria-selected="false" aria-controls="layout-kb" onclick="App.switchTab('kb')" data-i18n="tab.kb">&#x1F4DA; Knowledge Base</button>
+  <button class="tab-btn active" id="tab-viz" role="tab" aria-selected="true" aria-controls="layout-viz" data-app="switchTab" data-arg="viz" data-i18n="tab.viz">&#x1F4CA; Visualisierung</button>
+  <button class="tab-btn" id="tab-creator" role="tab" aria-selected="false" aria-controls="layout-creator" data-app="switchTab" data-arg="creator"><span data-i18n="tab.creator">&#x1F6E0;&#xFE0F; Creator</span> <span class="alpha-badge">ALPHA</span></button>
+  <button class="tab-btn" id="tab-guide" role="tab" aria-selected="false" aria-controls="layout-guide" data-app="switchTab" data-arg="guide" data-i18n="tab.guide">&#x1F4D6; XACML verstehen</button>
+  <button class="tab-btn" id="tab-kb" role="tab" aria-selected="false" aria-controls="layout-kb" data-app="switchTab" data-arg="kb" data-i18n="tab.kb">&#x1F4DA; Knowledge Base</button>
 </div>
 
 <div class="layout" id="layout-viz" role="tabpanel" aria-labelledby="tab-viz">
   <nav class="sidebar">
     <div class="sidebar-head">
       <span>Policies</span>
-      <button class="sb-clear-btn" id="sb-clear-btn" onclick="App.clearPolicies()"
+      <button class="sb-clear-btn" id="sb-clear-btn" data-app="clearPolicies"
               data-i18n-title="sidebar.clearBtn.title" data-i18n-aria="sidebar.clearBtn.title"
               title="Alle Policies entfernen" aria-label="Alle Policies entfernen">&#x1F5D1;</button>
     </div>
     <div class="sb-import-wrap">
-      <button class="sb-import-btn" onclick="App.openImportModal()" data-i18n="sidebar.importBtn">+ Policy importieren</button>
+      <button class="sb-import-btn" data-app="openImportModal" data-i18n="sidebar.importBtn">+ Policy importieren</button>
     </div>
     <div class="sidebar-list" id="sidebar-list" role="list" aria-label="Geladene Policies"></div>
   </nav>
   <div class="content-area" id="content-area">
     <div class="content-tab-nav">
-      <button class="content-tab active" id="ctab-viz" onclick="App.switchContentTab('viz')" data-i18n="ctab.viz">&#x1F4CA; Visualizer</button>
-      <button class="content-tab" id="ctab-editor" onclick="App.switchContentTab('xml-editor')" data-i18n="ctab.editor">&#x270F;&#xFE0F; XACML-Editor</button>
+      <button class="content-tab active" id="ctab-viz" data-app="switchContentTab" data-arg="viz" data-i18n="ctab.viz">&#x1F4CA; Visualizer</button>
+      <button class="content-tab" id="ctab-editor" data-app="switchContentTab" data-arg="xml-editor" data-i18n="ctab.editor">&#x270F;&#xFE0F; XACML-Editor</button>
     </div>
     <div class="content" id="content">
       <div class="empty-state">
         <div class="icon">&#x1F4C2;</div>
         <p data-i18n="empty.text">Noch keine Policy geladen</p>
-        <button class="import-trigger-btn" onclick="App.openImportModal()" data-i18n="empty.import">+ Policy importieren</button>
+        <button class="import-trigger-btn" data-app="openImportModal" data-i18n="empty.import">+ Policy importieren</button>
       </div>
     </div>
     <div class="editor-panel" id="editor-panel" style="display:none">
       <div class="editor-hdr">
         <div class="editor-toolbar">
-          <button class="editor-btn" onclick="App.handleEditorUpdate()" data-i18n="editor.update">&#x21BB; Visualizer aktualisieren</button>
-          <button class="editor-btn" onclick="App.handleBeautify()" data-i18n="editor.beautify">&#x2728; Beautify</button>
-          <button class="editor-btn" onclick="App.handleDownload()" data-i18n="editor.download">&#x2B07; Als XML herunterladen</button>
-          <button class="editor-btn editor-btn-reset" onclick="App.handleReset()" data-i18n="editor.reset">&#x21BA; Zur&#252;cksetzen</button>
+          <button class="editor-btn" data-app="handleEditorUpdate" data-i18n="editor.update">&#x21BB; Visualizer aktualisieren</button>
+          <button class="editor-btn" data-app="handleBeautify" data-i18n="editor.beautify">&#x2728; Beautify</button>
+          <button class="editor-btn" data-app="handleDownload" data-i18n="editor.download">&#x2B07; Als XML herunterladen</button>
+          <button class="editor-btn editor-btn-reset" data-app="handleReset" data-i18n="editor.reset">&#x21BA; Zur&#252;cksetzen</button>
           <span id="editorValidationStatus" class="editor-val-status"></span>
-          <button class="val-info-btn" id="editorValidationInfoBtn" style="display:none" onclick="App.openKbSection('kb-validation')"
+          <button class="val-info-btn" id="editorValidationInfoBtn" style="display:none" data-app="openKbSection" data-arg="kb-validation"
                   data-i18n-title="editor.valInfo.title" data-i18n-aria="editor.valInfo.aria"
                   title="Validierungsregeln erkl&#228;rt (Knowledge Base)" aria-label="Validierungsregeln erkl&#228;rt">&#x2139;</button>
           <span id="editorDirtyIndicator" class="editor-dirty" style="display:none" data-i18n="editor.dirty">&#x25CF; Ungespeicherte &#196;nderungen</span>
         </div>
         <div class="editor-reset-confirm" id="editorResetConfirm" style="display:none">
           <span class="editor-confirm-text" data-i18n="editor.reset.confirm">Alle &#196;nderungen verwerfen?</span>
-          <button class="editor-confirm-yes" onclick="App.confirmReset()" data-i18n="editor.reset.yes">Ja</button>
-          <button class="editor-confirm-no" onclick="App.cancelReset()" data-i18n="editor.reset.no">Abbrechen</button>
+          <button class="editor-confirm-yes" data-app="confirmReset" data-i18n="editor.reset.yes">Ja</button>
+          <button class="editor-confirm-no" data-app="cancelReset" data-i18n="editor.reset.no">Abbrechen</button>
         </div>
         <div class="editor-error-bar" id="editor-error-bar" style="display:none">
           <span id="editorErrorMsg" class="editor-error-msg"></span>
@@ -218,11 +201,11 @@
 </div>
 
 <!-- Slide-in panel for Enforcement details -->
-<div class="slide-overlay" id="enf-overlay" onclick="App.closeEnfPanel()"></div>
+<div class="slide-overlay" id="enf-overlay" data-app="closeEnfPanel"></div>
 <div class="slide-panel" id="enf-panel">
   <div class="slide-panel-hdr">
     <span class="slide-panel-title" id="enf-panel-title">FHIR Enforcement</span>
-    <button class="slide-close" onclick="App.closeEnfPanel()">&#x2715;</button>
+    <button class="slide-close" data-app="closeEnfPanel">&#x2715;</button>
   </div>
   <div class="slide-panel-body" id="enf-panel-body"></div>
 </div>
@@ -248,34 +231,31 @@
 
 
 <!-- Import Modal -->
-<div class="modal-overlay" id="import-overlay" onclick="if(event.target===this)App.closeImportModal()">
+<div class="modal-overlay" id="import-overlay" data-app="closeImportOverlay">
   <div class="modal" id="import-modal" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
     <div class="modal-hdr">
       <span class="modal-title" id="import-modal-title" data-i18n="modal.title">Policy importieren</span>
-      <button class="modal-close" onclick="App.closeImportModal()"
+      <button class="modal-close" data-app="closeImportModal"
               data-i18n-aria="modal.close.aria" aria-label="Dialog schlie&szlig;en">&#x2715;</button>
     </div>
     <div class="modal-tabs">
-      <button class="modal-tab active" id="mtab-paste" onclick="App.switchImportTab('paste')" data-i18n="modal.tab.paste">&#x1F4CB; XML einf&uuml;gen</button>
-      <button class="modal-tab" id="mtab-file" onclick="App.switchImportTab('file')" data-i18n="modal.tab.file">&#x1F4C1; Datei hochladen</button>
+      <button class="modal-tab active" id="mtab-paste" data-app="switchImportTab" data-arg="paste" data-i18n="modal.tab.paste">&#x1F4CB; XML einf&uuml;gen</button>
+      <button class="modal-tab" id="mtab-file" data-app="switchImportTab" data-arg="file" data-i18n="modal.tab.file">&#x1F4C1; Datei hochladen</button>
     </div>
     <div id="mtab-paste-body" class="modal-tab-body">
       <textarea class="import-textarea" id="import-textarea" rows="18"
         data-i18n-placeholder="modal.textarea.placeholder"
         placeholder="XACML-Policy hier einf&#252;gen...&#10;&#10;Beispiel:&#10;&lt;PolicySet xmlns=&quot;urn:oasis:names:tc:xacml:3.0:core:schema:wd-17&quot; ...&gt;&#10;  ...&#10;&lt;/PolicySet&gt;"></textarea>
       <div class="import-error" id="import-paste-error" style="display:none"></div>
-      <button class="import-load-btn" onclick="App.importFromPaste()" data-i18n="modal.load">&#x1F4E5; Laden</button>
+      <button class="import-load-btn" data-app="importFromPaste" data-i18n="modal.load">&#x1F4E5; Laden</button>
     </div>
     <div id="mtab-file-body" class="modal-tab-body" style="display:none">
       <div class="import-dropzone" id="import-drop"
-           ondragover="App.importDragOver(event)"
-           ondragleave="App.importDragLeave(event)"
-           ondrop="App.importDrop(event)"
-           onclick="document.getElementById('import-file-input').click()">
+           data-app="chooseImportFile">
         <div class="import-drop-icon">&#x1F4C2;</div>
         <p class="import-drop-text" data-i18n="modal.drop.text">XML-Datei hier ablegen</p>
-        <button class="import-file-btn" onclick="event.stopPropagation();document.getElementById('import-file-input').click()" data-i18n="modal.drop.btn">Oder Datei ausw&auml;hlen</button>
-        <input type="file" id="import-file-input" accept="application/xml,text/xml,.xml" multiple style="display:none" onchange="App.importFromFiles(this)">
+        <button class="import-file-btn" data-app="chooseImportFile" data-i18n="modal.drop.btn">Oder Datei ausw&auml;hlen</button>
+        <input type="file" id="import-file-input" accept="application/xml,text/xml,.xml" multiple style="display:none" data-app-change="importFromFiles">
       </div>
       <div class="import-error" id="import-file-error" style="display:none"></div>
     </div>
