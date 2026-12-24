@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self';
-                 script-src 'self' https://statistics.puschmann.io;
+                 script-src 'self';
                  style-src 'self' 'unsafe-inline';
                  connect-src 'self' https://statistics.puschmann.io;
                  object-src 'none';
@@ -78,8 +78,10 @@
   <link rel="stylesheet" href="css/simulator.css">
   <!-- Anti-flash: set theme before CSS renders -->
   <script src="js/boot.js"></script>
-  <!-- data-exclude-hash: Share-Links (#ne=…) enthalten die komplette Policy und dürfen nicht in die Statistik -->
-  <script defer src="https://statistics.puschmann.io/script.js" data-website-id="42e00316-644f-4b96-b388-e271b095351a" data-exclude-hash="true"></script>
+  <!-- data-exclude-hash: Share-Links (#ne=…) enthalten die komplette Policy und dürfen nicht in die Statistik.
+       Das Script liegt unverändert aus Umami 3.5.1 in vendor/. So kann ein Fehler auf dem Statistik-Server keinen Code in diese Seite bringen.
+       Nach einem Umami-Update die Datei bei Bedarf durch die neue script.js ersetzen. -->
+  <script defer src="vendor/umami.js" data-host-url="https://statistics.puschmann.io" data-website-id="42e00316-644f-4b96-b388-e271b095351a" data-exclude-hash="true"></script>
 </head>
 <body>
 

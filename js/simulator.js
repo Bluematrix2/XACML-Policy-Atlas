@@ -234,6 +234,7 @@ const PolicySimulator = (() => {
       const doc        = new DOMParser().parseFromString(xmlStr, 'application/xml');
       const parseError = doc.querySelector('parsererror');
       if (parseError) throw new Error(parseError.textContent.split('\n')[0].trim());
+      if (doc.doctype) throw new Error(I18n.t('xml.err.doctype'));
 
       const valueText = el => {
         const cv = el.querySelector('CodedValue'), ii = el.querySelector('InstanceIdentifier');

@@ -86,6 +86,7 @@ const TRANSLATIONS = {
 
     // ── Editor errors / status ──
     'editor.err.beautify': 'Beautify nicht möglich: Das XML ist fehlerhaft oder lässt sich nicht verlustfrei umformen.',
+    'xml.err.doctype':     'XML mit DOCTYPE wird nicht unterstützt. Bitte die DOCTYPE-Angabe entfernen.',
     'editor.err.line':     'Zeile {line}: XML ist fehlerhaft. Bitte Syntax prüfen.',
     'editor.err.render':   'Fehler beim Rendern: {msg}',
     'editor.valid.xml':    'Gültiges XML',
@@ -743,6 +744,7 @@ const TRANSLATIONS = {
 
     // ── Editor errors / status ──
     'editor.err.beautify': 'Beautify not possible: the XML is invalid or cannot be reformatted without loss.',
+    'xml.err.doctype':     'XML with a DOCTYPE is not supported. Please remove the DOCTYPE declaration.',
     'editor.err.line':     'Line {line}: XML is invalid. Please check syntax.',
     'editor.err.render':   'Render error: {msg}',
     'editor.valid.xml':    'Valid XML',

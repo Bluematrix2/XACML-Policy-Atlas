@@ -93,10 +93,11 @@ const App = (() => {
     const doc = parser.parseFromString(xmlString, 'application/xml');
     const parseError = doc.querySelector('parsererror');
 
-    if (parseError) {
-      const text = parseError.textContent;
+    // Eine DTD kann Attribute und Text ergänzen, die im Dokument nicht stehen. XACML braucht keine.
+    if (parseError || doc.doctype) {
+      const text = parseError ? parseError.textContent : '';
       const lineMatch = text.match(/line[^\d]*(\d+)/i);
-      const msg = extractReadableError(text);
+      const msg = parseError ? extractReadableError(text) : I18n.t('xml.err.doctype');
       return {
         valid: false,
         errors: [{ line: lineMatch ? parseInt(lineMatch[1]) : null, message: msg }],
