@@ -20,7 +20,7 @@ const CSVParser = (() => {
       const line = lines[i].trim();
       if (!line) continue;
       const cols = line.split(';');
-      const entry = {};
+      const entry = Object.create(null); // Spaltennamen stammen aus der Datei
       headers.forEach((h, j) => { entry[h] = (cols[j] || '').trim(); });
       entries.push(entry);
     }
@@ -35,28 +35,28 @@ const CSVParser = (() => {
 // ================================================================
 
 const LabelMapper = (() => {
-  let _byId = {};
+  let _byId = new Map();
   let _loaded = false;
 
   function load(entries) {
-    _byId = {};
+    _byId = new Map();
     for (const e of entries) {
-      if (e.id) _byId[e.id] = e;
+      if (e.id) _byId.set(e.id, e);
     }
     _loaded = true;
   }
 
   function lookup(id) {
     if (!id) return null;
-    return _byId[id.trim()] || null;
+    return _byId.get(id.trim()) || null;
   }
 
   function lookupCV(code, codeSystem) {
-    return _byId[`${code}@${codeSystem}`] || null;
+    return _byId.get(`${code}@${codeSystem}`) || null;
   }
 
   function isLoaded() { return _loaded; }
-  function clear() { _byId = {}; _loaded = false; }
+  function clear() { _byId = new Map(); _loaded = false; }
 
   return { load, lookup, lookupCV, isLoaded, clear };
 })();

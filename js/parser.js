@@ -10,7 +10,17 @@ function esc(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Gibt nur echte Farbangaben zurück (#rgb, #rrggbb oder Farbname), sonst den Fallback.
+// Farben stammen aus Mapping-CSVs und landen in style-Attributen.
+function safeColor(color, fallback) {
+  const c = String(color == null ? '' : color).trim();
+  if (/^#[0-9a-f]{6}$/i.test(c) || /^[a-z]{3,20}$/i.test(c)) return c;
+  if (/^#[0-9a-f]{3}$/i.test(c)) return '#' + c.slice(1).replace(/./g, '$&$&');
+  return fallback;
 }
 
 // Bestimmt anhand der WCAG-Luma-Formel, ob ein Hex-Farbwert als „hell" gilt.
@@ -293,4 +303,4 @@ const XACMLParser = (() => {
   return { parse };
 })();
 
-export { esc, isLightColor, lastSegment, childrenByName, childByName, descendantByName, XACMLParser };
+export { esc, safeColor, isLightColor, lastSegment, childrenByName, childByName, descendantByName, XACMLParser };

@@ -12,25 +12,9 @@ import { XACMLGuide } from './guide.js';
 import { KnowledgeBase } from './kb.js';
 import { PolicyCreator } from './creator.js';
 import { I18n } from './i18n.js';
-
-// ── Upload security constants ──
-const MAX_XML_SIZE = 5 * 1024 * 1024;  // 5 MB
-const MAX_CSV_SIZE = 1 * 1024 * 1024;  // 1 MB
-
-const ALLOWED_XML_EXT = '.xml';
-const ALLOWED_CSV_EXT = '.csv';
-
-function _checkFile(file, allowedExt, maxBytes) {
-  if (!file.name.toLowerCase().endsWith(allowedExt)) {
-    alert(I18n.t('file.err.type', { ext: allowedExt.toUpperCase() }));
-    return false;
-  }
-  if (file.size > maxBytes) {
-    alert(I18n.t('file.err.size', { mb: Math.round(maxBytes / 1024 / 1024), name: file.name }));
-    return false;
-  }
-  return true;
-}
+import {
+  MAX_XML_SIZE, MAX_CSV_SIZE, ALLOWED_XML_EXT, ALLOWED_CSV_EXT, checkFile,
+} from './files.js';
 
 const App = (() => {
   let _currentFilter = 'all';
@@ -540,7 +524,7 @@ const App = (() => {
   async function loadCSV(input) {
     const file = input.files[0];
     if (!file) return;
-    if (!_checkFile(file, ALLOWED_CSV_EXT, MAX_CSV_SIZE)) { input.value = ''; return; }
+    if (!checkFile(file, ALLOWED_CSV_EXT, MAX_CSV_SIZE)) { input.value = ''; return; }
     try {
       const text = await file.text();
       onMappingFileLoaded(file.name, text);
@@ -645,9 +629,8 @@ const App = (() => {
       `<div class="val-check-row val-check-row--warn"><span>\u26A0\uFE0F</span><span>${esc(w)}</span></div>`
     ).join('');
 
-    const pId = policyId.replace(/'/g, "\\'");
     const fixBtn = hasError
-      ? `<button class="val-fix-btn" onclick="App.fixPolicyInEditor('${pId}')">${esc(I18n.t('val.fixBtn'))}</button>`
+      ? `<button class="val-fix-btn" data-app="fixPolicyInEditor" data-arg="${esc(policyId)}">${esc(I18n.t('val.fixBtn'))}</button>`
       : '';
 
     summaryBox.insertAdjacentHTML('beforeend',
@@ -949,7 +932,7 @@ const App = (() => {
   async function loadEnforcement(input) {
     const file = input.files[0];
     if (!file) return;
-    if (!_checkFile(file, ALLOWED_CSV_EXT, MAX_CSV_SIZE)) { input.value = ''; return; }
+    if (!checkFile(file, ALLOWED_CSV_EXT, MAX_CSV_SIZE)) { input.value = ''; return; }
     try {
       const text = await file.text();
       EnforcementMapper.load(text);
@@ -992,7 +975,7 @@ const App = (() => {
 
     let html = `<div class="enf-resource-title">&#x1F3E5; ${esc(fhirType)}</div>`;
     //html += `<a class="enf-fhir-link" href="https://hl7.org/fhir/${FHIR_VERSION}/${fhirType.toLowerCase()}.html" target="_blank" rel="noopener">`;
-    html += `<a class="enf-fhir-link" href="https://hl7.org/fhir/${esc(fhirType.toLowerCase())}.html" target="_blank" rel="noopener">`;
+    html += `<a class="enf-fhir-link" href="https://hl7.org/fhir/${esc(encodeURIComponent(fhirType.toLowerCase()))}.html" target="_blank" rel="noopener">`;
     html += `${esc(I18n.t('enf.fhirLink', { version: FHIR_VERSION }))}</a>`;
 
     if (!data) {
@@ -1713,6 +1696,17 @@ const App = (() => {
 // ── Expose to window for inline event handlers in HTML ──
 window.App = App;
 window.TreeRenderer = TreeRenderer;
+
+// ── Buttons, deren Argument aus einer Policy stammt ──
+// Der Wert steht als Text in data-arg und wird nie als Code ausgewertet.
+const DATA_ACTIONS = {
+  openEnfPanel:      arg => App.openEnfPanel(arg),
+  fixPolicyInEditor: arg => App.fixPolicyInEditor(arg),
+};
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-app]');
+  if (el && Object.hasOwn(DATA_ACTIONS, el.dataset.app)) DATA_ACTIONS[el.dataset.app](el.dataset.arg);
+});
 
 // ── Handle URL hash on initial load (e.g. shared guide/kb anchor links) ──
 (function handleInitialHash() {
