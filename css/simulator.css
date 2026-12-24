@@ -508,6 +508,7 @@
 }
 .sim-test-status--pending { color: var(--text-muted); }
 .sim-test-status--pass    { color: var(--permit-color, #16a34a); }
+.sim-test-status--warn    { color: var(--text-muted); }
 .sim-test-status--fail    { color: var(--deny-color, #dc3545); }
 
 .sim-test-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }

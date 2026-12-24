@@ -129,6 +129,29 @@ const TreeRenderer = (() => {
     return fallbackChip(v, attrHint);
   }
 
+  // ── Vergleichsfunktion und Issuer ──
+  // Ein Chip zeigt nur den Wert. Alles, was nicht „ist gleich" bedeutet, muss zusätzlich sichtbar sein.
+
+  const EQUAL_FN = /^urn:(oasis:names:tc:xacml:[\d.]+|hl7-org:v3):function:[A-Za-z0-9]+-equal$/;
+  const isFn     = (uri, name) => new RegExp(`^urn:oasis:names:tc:xacml:[\\d.]+:function:${name}$`).test(uri || '');
+
+  // Name der Funktion als Text, '' bei Gleichheit
+  function matchFnText(uri) {
+    if (EQUAL_FN.test(uri || '')) return '';
+    const e = LabelMapper.lookup(uri);
+    return e ? e.label : lastSegment(uri) || '?';
+  }
+
+  function matchFnHtml(uri) {
+    const text = matchFnText(uri);
+    return text ? `<span class="cond-fn" title="${esc(uri || '')}">${esc(text)}</span> ` : '';
+  }
+
+  function issuerHtml(designator) {
+    return designator && designator.issuer
+      ? ` <span class="chip-cat">(Issuer: ${esc(designator.issuer)})</span>` : '';
+  }
+
   // Returns plain text label for a matchValue (for summary box)
   function getValueLabel(matchValue) {
     const { dataType, value, code, codeSystem } = matchValue;
@@ -170,7 +193,7 @@ const TreeRenderer = (() => {
         }
         const cat = showCategory
           ? `<span class="chip-cat">${esc(categoryLabel(match.cat))}</span> ` : '';
-        return cat + valueChip(match.value, attrId, hint);
+        return cat + matchFnHtml(match.matchId) + valueChip(match.value, attrId, hint) + issuerHtml(match.designator);
       });
 
       return parts.join(undChip());
@@ -189,6 +212,8 @@ const TreeRenderer = (() => {
 
   // ── Condition rendering ──
 
+  const ATTR_CLASS = { SubjectAttr: 'cond-subj', ResourceAttr: 'cond-res', ActionAttr: 'cond-act' };
+
   function condNode(node) {
     if (!node) return '';
     switch (node.nodeType) {
@@ -198,23 +223,13 @@ const TreeRenderer = (() => {
         const label = e ? e.label : lastSegment(node.functionId);
         return `<em>${esc(label)}</em>`;
       }
-      case 'SubjectAttr': {
-        const e = LabelMapper.lookup(node.attributeId);
-        return `<span class="cond-subj">${esc(e ? e.label : lastSegment(node.attributeId))}</span>`;
-      }
-      case 'ResourceAttr': {
-        const e = LabelMapper.lookup(node.attributeId);
-        return `<span class="cond-res">${esc(e ? e.label : lastSegment(node.attributeId))}</span>`;
-      }
-      case 'ActionAttr': {
-        const e = LabelMapper.lookup(node.attributeId);
-        return `<span class="cond-act">${esc(e ? e.label : lastSegment(node.attributeId))}</span>`;
-      }
+      case 'SubjectAttr':
+      case 'ResourceAttr':
+      case 'ActionAttr':
       case 'EnvAttr':
       case 'Attr': {
-        // XACML 3.0 generic AttributeDesignator (environment or unknown category)
         const e = LabelMapper.lookup(node.attributeId);
-        return `<span class="cond-val">${esc(e ? e.label : lastSegment(node.attributeId))}</span>`;
+        return `<span class="${ATTR_CLASS[node.nodeType] || 'cond-val'}">${esc(e ? e.label : lastSegment(node.attributeId))}</span>${issuerHtml(node)}`;
       }
       case 'Value': {
         if (node.dataType === 'CV')  return `<span class="cond-val">${esc(node.code)}@${esc(node.codeSystem)}</span>`;
@@ -228,24 +243,21 @@ const TreeRenderer = (() => {
   }
 
   // Wandelt einen XACML Apply-Knoten in lesbares HTML um.
-  // Sonderfälle: :not → „NICHT(…)", any-of-any → „attr entspricht attr",
+  // Sonderfälle: not → „NICHT(…)", any-of-any → „attr entspricht attr" (oder der Name der Funktion),
   // alle anderen → functionName(arg1, arg2, …).
   function condApply(apply) {
     const fn = apply.functionId || '';
 
-    if (fn.includes(':not')) {
-      const inner = apply.args[0] ? condNode(apply.args[0]) : '';
-      return `<span class="cond-not">${esc(I18n.t('renderer.not'))}</span>(${inner})`;
+    if (isFn(fn, 'not') && apply.args.length === 1) {
+      return `<span class="cond-not">${esc(I18n.t('renderer.not'))}</span>(${condNode(apply.args[0])})`;
     }
 
-    if (fn.includes('any-of-any')) {
-      // Lesbare Darstellung: [linkes Attribut] entspricht [rechtes Attribut]
-      const attrArgs = apply.args.filter(a => a.nodeType !== 'Function');
-      if (attrArgs.length === 2) {
-        return `${condNode(attrArgs[0])} <em style="color:#9e9e9e">${esc(I18n.t('renderer.entspricht'))}</em> ${condNode(attrArgs[1])}`;
-      }
-      const argStrs = apply.args.map(condNode).filter(Boolean);
-      return `<span class="cond-fn">${esc(lastSegment(fn))}</span>(${argStrs.join(', ')})`;
+    // Lesbare Darstellung: [linkes Attribut] entspricht [rechtes Attribut]
+    if (isFn(fn, 'any-of-any') && apply.args.length === 3 && apply.args[0].nodeType === 'Function') {
+      const [compareFn, left, right] = apply.args;
+      const relation = matchFnHtml(compareFn.functionId)
+        || `<em style="color:#9e9e9e">${esc(I18n.t('renderer.entspricht'))}</em> `;
+      return `${condNode(left)} ${relation}${condNode(right)}`;
     }
 
     const e = LabelMapper.lookup(fn);
@@ -263,7 +275,7 @@ const TreeRenderer = (() => {
     const impactLbl = isDeny ? 'Deny' : 'Permit';
 
     // Detect top-level NOT (negated condition)
-    const isNegated = cond.functionId && cond.functionId.includes(':not');
+    const isNegated = isFn(cond.functionId, 'not');
     const negHint   = isNegated
       ? ` <span style="font-size:11px;color:#757575;font-weight:400">${esc(I18n.t('renderer.negated'))}</span>`
       : '';
@@ -349,7 +361,7 @@ const TreeRenderer = (() => {
     if (policy.target && policy.target.subjects) {
       for (const group of policy.target.subjects) {
         for (const match of group) {
-          const label = getValueLabel(match.value);
+          const label = [matchFnText(match.matchId), getValueLabel(match.value)].filter(Boolean).join(' ');
           if (label && !subjectLabels.includes(label)) subjectLabels.push(label);
         }
       }
@@ -361,7 +373,7 @@ const TreeRenderer = (() => {
     );
 
     // Collect FHIR resources and their access modes from rules
-    const fhirResMap = new Map(); // type → Set<'read'|'write'>
+    const fhirResMap = new Map(); // Anzeigename → { type, modes: Set<'read'|'write'> }
     for (const rule of allRules) {
       if (!rule.target) continue;
       const actions = (rule.target.actions || []).flatMap(ag => ag.map(m => (m.value.value || '').toLowerCase()));
@@ -375,9 +387,10 @@ const TreeRenderer = (() => {
           if (match.designator && match.designator.attributeId === FHIR_ATTR_ID) {
             const type = (match.value.value || '').trim();
             if (!type) continue;
-            if (!fhirResMap.has(type)) fhirResMap.set(type, new Set());
-            if (hasRead)  fhirResMap.get(type).add('read');
-            if (hasWrite) fhirResMap.get(type).add('write');
+            const label = [matchFnText(match.matchId), type].filter(Boolean).join(' ');
+            if (!fhirResMap.has(label)) fhirResMap.set(label, { type, modes: new Set() });
+            if (hasRead)  fhirResMap.get(label).modes.add('read');
+            if (hasWrite) fhirResMap.get(label).modes.add('write');
           }
         }
       }
@@ -423,13 +436,13 @@ const TreeRenderer = (() => {
       html += `<div class="summary-row">`;
       html += `<span class="summary-label">${esc(I18n.t('renderer.summary.fhir'))}</span>`;
 
-      const renderResChip = ([type, modes]) => {
+      const renderResChip = ([label, { type, modes }]) => {
         const readOnly = !modes.has('write');
         const badge    = readOnly ? 'READ' : 'READ+WRITE';
         const bColor   = readOnly ? '#1565c0' : '#2e7d32';
         return `<span class="summary-chip">`
              + `<a class="fhir-link" href="${fhirSpecUrl(type)}" target="_blank" rel="noopener" title="FHIR ${FHIR_VERSION}: ${esc(type)}">&#x1F517;</a>`
-             + ` ${esc(type)}&nbsp;<span style="color:${bColor};font-size:10px;font-weight:700">${badge}</span>`
+             + ` ${esc(label)}&nbsp;<span style="color:${bColor};font-size:10px;font-weight:700">${badge}</span>`
              + `</span>`;
       };
 

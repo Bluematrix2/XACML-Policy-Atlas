@@ -287,7 +287,11 @@ const NodeEditor = (() => {
 
   function _emit() {
     _updateValidation();
-    try { sessionStorage.setItem(NE_SESS_KEY, JSON.stringify({ nodes: _nodes, edges: _edges })); } catch (_) {}
+    try {
+      sessionStorage.setItem(NE_SESS_KEY, JSON.stringify({ nodes: _nodes, edges: _edges }));
+    } catch (_) {
+      clearSession(); // Lieber nichts wiederherstellen als einen veralteten Stand
+    }
     if (_onPolicyChange) {
       const p = _toPolicyModel();
       if (p) _onPolicyChange(p);
@@ -728,7 +732,11 @@ const NodeEditor = (() => {
     _pushHistory();
     const node = { id: _uid(), type, x, y, data: _defaultData(type) };
     _nodes.push(node);
+    // Nur verbundene Regeln gehören zur Policy, deshalb wird eine neue gleich verbunden
+    const policy = type === 'rule' ? _nodes.find(n => n.type === 'policy') : null;
+    if (policy) _edges.push({ id: _uid(), fromId: policy.id, toId: node.id });
     _canvas.appendChild(_makeNodeEl(node));
+    _renderEdges();
     _wrap.querySelector('.ne-empty-hint')?.style.setProperty('display', 'none');
     _updateValidation();
     _emit();
@@ -1106,6 +1114,8 @@ const NodeEditor = (() => {
   }
 
   function _onKeyDown(e) {
+    // Der Listener gilt für das ganze Dokument. Ein ausgeblendeter Editor zeigt nicht den aktuellen Stand.
+    if (!_canvas || _wrap.getClientRects().length === 0) return;
     if (['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)) return;
     if (e.key === 'Delete' || e.key === 'Backspace') {
       if (_selNode) { _showDeleteConfirm(_selNode); }

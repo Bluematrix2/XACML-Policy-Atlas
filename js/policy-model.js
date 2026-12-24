@@ -9,7 +9,7 @@
 //  fehlende Bedingung würde die Policy unbemerkt erweitern.
 // ================================================================
 
-import { CONDITION_FUNCTIONS, ONE_AND_ONLY_FN } from './constants.js';
+import { CONDITION_CATEGORIES, CONDITION_FUNCTIONS, ONE_AND_ONLY_FN } from './constants.js';
 
 const MATCH_CATEGORIES = ['subject', 'resource', 'action'];
 const VALUE_TYPES      = ['simple', 'cv', 'ii'];
@@ -111,11 +111,12 @@ function sanitizeCondition(c) {
   requireObject(c, 'condition');
   return {
     ...splitFunction(toText(c.functionId), toText(c.functionCustom)),
-    arg1Cat:        toText(c.arg1Cat),
+    // Leere Angaben bedeuten dasselbe wie der erste Eintrag, den die Auswahlfelder dann anzeigen
+    arg1Cat:        toText(c.arg1Cat)      || CONDITION_CATEGORIES[0].value,
     arg1AttrId:     toText(c.arg1AttrId),
-    arg1DataType:   toText(c.arg1DataType),
+    arg1DataType:   toText(c.arg1DataType) || DATA_TYPE_STRING,
     arg2Value:      toText(c.arg2Value),
-    arg2DataType:   toText(c.arg2DataType),
+    arg2DataType:   toText(c.arg2DataType) || DATA_TYPE_STRING,
   };
 }
 
@@ -203,9 +204,10 @@ function conditionFunction(c) {
   return (c.functionId === '__custom__' ? c.functionCustom || '' : c.functionId || '').trim();
 }
 
-// Bedingungen mit gewählter Funktion. Ohne Funktion ist die Eingabe unfertig.
-function activeConditions(rule) {
-  return (rule.conditions || []).filter(c => conditionFunction(c) !== '');
+// Eine Bedingung ohne Funktion ist eine unfertige Eingabe. Sie wegzulassen würde die Regel
+// erweitern: Der Export lehnt sie ab, der Simulator wertet sie als unbestimmt.
+function hasUnfinishedCondition(rule) {
+  return rule.conditions.some(c => conditionFunction(c) === '');
 }
 
 // Werteliste „a, b, c" der Mengenfunktionen
@@ -225,12 +227,12 @@ function simpleConditionToExpr(c) {
   if (fn === STRING_IS_IN || fn === STRING_ANY_MEMBER) {
     return apply(fn, [fn === STRING_IS_IN ? one : attr, apply(STRING_BAG, splitList(c.arg2Value).map(value))]);
   }
-  return apply(fn, [one, value(c.arg2Value)]);
+  return apply(fn, [one, value(c.arg2Value.trim())]);
 }
 
 // Gesamter Ausdruck der Condition einer Regel oder null
 function conditionToExpr(rule) {
-  const items   = activeConditions(rule).map(simpleConditionToExpr);
+  const items   = rule.conditions.map(simpleConditionToExpr);
   const combine = (op, list) => (list.length === 1 ? list[0] : apply(`${FN_1_0}${op}`, list));
   const own     = items.length ? combine(rule.conditionOp === 'OR' ? 'or' : 'and', items) : null;
   const parts   = [rule.conditionExpr, own].filter(Boolean);
@@ -267,7 +269,7 @@ export {
   isPlainObject, requireObject, requireArray, toText, oneOf,
   normalizeEffect, sanitizeMatch, sanitizeTarget, sanitizeCondition, sanitizeRule,
   sanitizeExpr, sanitizePolicy, sanitizePolicySet,
-  matchHasValue, activeGroups, activeConditions, conditionFunction, conditionToExpr, exprText, matchValueText,
+  matchHasValue, activeGroups, hasUnfinishedCondition, conditionFunction, conditionToExpr, exprText, matchValueText,
   simpleConditionToExpr, splitFunction, splitList, shortName,
   effectiveAttributeId, effectiveMatchId, effectiveDataType,
 };
