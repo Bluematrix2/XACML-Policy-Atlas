@@ -298,6 +298,8 @@ const XACMLParser = (() => {
       doc = new DOMParser().parseFromString(xmlText, 'application/xml');
       const err = doc.querySelector('parsererror');
       if (err) throw new Error(err.textContent.split('\n')[0]);
+      // Eine DTD kann Attribute und Text ergänzen, die im Dokument nicht stehen
+      if (doc.doctype) throw new Error('<!DOCTYPE>');
     } catch (e) {
       throw new Error('XML Parse-Fehler: ' + e.message);
     }
