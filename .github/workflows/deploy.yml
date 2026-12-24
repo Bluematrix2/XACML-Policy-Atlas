@@ -56,6 +56,7 @@ jobs:
           FTP_PORT: ${{ secrets.FTP_PORT }}
           FTP_PROTOCOL: ${{ secrets.FTP_PROTOCOL }}
           FTP_REMOTE_DIR: ${{ secrets.FTP_REMOTE_DIR }}
+          SFTP_KNOWN_HOSTS: ${{ secrets.SFTP_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           : "${FTP_HOST:?Secret FTP_HOST fehlt}"
@@ -68,6 +69,24 @@ jobs:
           PORT_ARG=""
           [ -n "${FTP_PORT:-}" ] && PORT_ARG="-p ${FTP_PORT}"
 
+          # SFTP: nur mit bekanntem Hostschlüssel verbinden, sonst ginge das Passwort an jeden,
+          # der sich als Server ausgibt. Das Secret enthält Zeilen im known_hosts-Format:
+          #   Port 22:       host ssh-ed25519 AAAA…
+          #   anderer Port:  [host]:port ssh-ed25519 AAAA…
+          SFTP_CONNECT=""
+          if [ "${PROTOCOL}" = "sftp" ]; then
+            : "${SFTP_KNOWN_HOSTS:?Secret SFTP_KNOWN_HOSTS fehlt (Hostschlüssel des SFTP-Servers im known_hosts-Format)}"
+            KNOWN_HOSTS_FILE="${RUNNER_TEMP}/sftp_known_hosts"
+            printf '%s\n' "${SFTP_KNOWN_HOSTS}" | tr -d '\r' > "${KNOWN_HOSTS_FILE}"
+            HOST_ENTRY="${FTP_HOST}"
+            if [ -n "${FTP_PORT:-}" ] && [ "${FTP_PORT}" != "22" ]; then HOST_ENTRY="[${FTP_HOST}]:${FTP_PORT}"; fi
+            if ! ssh-keygen -F "${HOST_ENTRY}" -f "${KNOWN_HOSTS_FILE}" > /dev/null; then
+              echo "::error::SFTP_KNOWN_HOSTS enthält keinen Eintrag für den Host aus FTP_HOST (und FTP_PORT)."
+              exit 1
+            fi
+            SFTP_CONNECT="set sftp:connect-program \"ssh -a -x -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${KNOWN_HOSTS_FILE} -o GlobalKnownHostsFile=/dev/null\";"
+          fi
+
           lftp -c "
             set net:max-retries 3;
             set net:timeout 30;
@@ -75,7 +94,8 @@ jobs:
             set ftp:ssl-force true;
             set ftp:ssl-protect-data true;
             set ssl:verify-certificate true;
-            set sftp:auto-confirm yes;
+            set sftp:auto-confirm no;
+            ${SFTP_CONNECT}
             open ${PORT_ARG} -u \"${FTP_USERNAME}\" --env-password ${PROTOCOL}://${FTP_HOST};
             mkdir -p -f \"${REMOTE_DIR}\";
             mirror --reverse --delete --verbose --parallel=4 \
