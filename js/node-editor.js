@@ -8,13 +8,20 @@
 import { I18n } from './i18n.js';
 import { esc } from './parser.js';
 import {
+  RULE_COMBINING_ALGS,
   CONDITION_FUNCTIONS    as NE_COND_FUNCTIONS,
   CONDITION_CATEGORIES   as NE_COND_CATEGORIES,
   CONDITION_DATA_TYPES   as NE_CONDITION_DATA_TYPES,
   MATCH_ID_OPTIONS       as NE_MATCH_ID_OPTIONS,
   MATCH_DATATYPE_OPTIONS as NE_MATCH_DATATYPE_OPTIONS,
 } from './constants.js';
-import { requireObject, requireArray, toText, oneOf, EFFECTS, VALUE_TYPES } from './policy-model.js';
+import {
+  ALLOWED_TARGETS, NODE_COLORS,
+  sanitizeGraph, graphToPolicy, policyToGraph, policyRuleNodes, ruleChildren,
+} from './node-graph.js';
+import {
+  activeGroups, matchValueText, effectiveMatchId, effectiveDataType, exprText, shortName, sanitizePolicy,
+} from './policy-model.js';
 
 const NODE_W      = 230; // Knotenbreite in Canvas-Pixeln — muss mit .ne-node { width: 230px } übereinstimmen
 const PORT_Y      = 26;  // Port-Mittelpunkt Y = top:19px + halbe Port-Höhe (13px)
@@ -22,94 +29,7 @@ const INIT_PX     = 30;  // Start-PanX — hält Knoten sicher im sichtbaren Ber
 const INIT_PY     = 30;  // Start-PanY
 const NE_SESS_KEY = 'xacml-ne-state'; // sessionStorage-Schlüssel für Knoten-Layout
 
-// ── Erlaubte Verbindungsregeln: Quelltyp → erlaubte Zieltypen ───────────
-// Definiert die gültige Graphstruktur: Policy → Rule → Subject/Action/Resource/Condition
-const ALLOWED_TARGETS = {
-  policy:    ['rule'],
-  rule:      ['subject', 'action', 'resource', 'condition'],
-  subject:   [],
-  action:    [],
-  resource:  [],
-  condition: [],
-  note:      [],
-};
-
-// ── Node color cycle ────────────────────────────────────────────────────
-const NODE_COLORS = ['', 'blue', 'green', 'orange', 'red', 'purple'];
-
-// ── Zulässige Daten je Knotentyp ────────────────────────────────────────
-// Der Graph kann aus einem Share-Link stammen. Übernommen werden nur diese Felder.
-const NODE_TEXT_FIELDS = {
-  policy:    ['name', 'description', 'version', 'combiningAlg'],
-  rule:      ['name', 'description', 'effect'],
-  subject:   ['attrType', 'value', 'matchId', 'dataType', 'valueType', 'cvCode', 'cvCodeSystem', 'iiRoot'],
-  action:    ['attributeId', 'action', 'customAction', 'matchId', 'dataType'],
-  resource:  ['attributeId', 'identifier', 'matchId', 'dataType', 'valueType', 'cvCode', 'cvCodeSystem', 'iiRoot'],
-  condition: ['category', 'attribute', 'functionId', 'functionCustom', 'value', 'logic', 'arg1DataType', 'arg2DataType'],
-  note:      ['text'],
-};
-const NODE_FLAG_FIELDS = { resource: ['wildcard'] };
-const NODE_ENUM_FIELDS = {
-  version:   ['2.0', '3.0'],
-  effect:    EFFECTS,
-  valueType: VALUE_TYPES,
-  logic:     ['AND', 'OR'],
-};
-const MAX_NODES = 5000;
-const MAX_EDGES = 10000;
-
-// Baut aus beliebigen Daten einen gültigen Graphen oder wirft einen Fehler.
-// Ein unvollständig übernommener Graph könnte mehr erlauben als das Original,
-// deshalb wird bei einem Verstoß der ganze Graph abgelehnt.
-function sanitizeGraph(raw) {
-  requireObject(raw, 'graph');
-  const rawNodes = requireArray(raw.nodes, 'nodes');
-  const rawEdges = requireArray(raw.edges || [], 'edges');
-  if (rawNodes.length === 0 || rawNodes.length > MAX_NODES || rawEdges.length > MAX_EDGES) {
-    throw new Error('Invalid graph size');
-  }
-  const checkId = id => {
-    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw new Error('Invalid id');
-    return id;
-  };
-  const typeById = new Map();
-  const nodes = rawNodes.map(n => {
-    requireObject(n, 'node');
-    const id = checkId(n.id);
-    if (typeById.has(id)) throw new Error('Duplicate node id');
-    if (!Object.hasOwn(ALLOWED_TARGETS, n.type)) throw new Error('Invalid node type');
-    if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) throw new Error('Invalid position');
-    typeById.set(id, n.type);
-
-    const src  = requireObject(n.data || {}, 'node data');
-    const data = { color: NODE_COLORS.includes(src.color) ? src.color : '' };
-    for (const key of NODE_TEXT_FIELDS[n.type]) {
-      if (src[key] === undefined) continue;
-      data[key] = Object.hasOwn(NODE_ENUM_FIELDS, key)
-        ? oneOf(src[key], NODE_ENUM_FIELDS[key], '', key)
-        : toText(src[key]);
-    }
-    for (const key of NODE_FLAG_FIELDS[n.type] || []) data[key] = src[key] === true;
-    if (src._advOpen === true) data._advOpen = true;
-    return { id, type: n.type, x: n.x, y: n.y, data };
-  });
-  const edges = rawEdges.map(e => {
-    requireObject(e, 'edge');
-    const from = typeById.get(e.fromId), to = typeById.get(e.toId);
-    if (!from || !ALLOWED_TARGETS[from].includes(to)) throw new Error('Invalid edge');
-    return { id: checkId(e.id), fromId: e.fromId, toId: e.toId };
-  });
-  return { nodes, edges };
-}
-
 // ── XACML mappings — aligned with form editor ───────────────────────────
-const SUBJECT_ATTR_IDS = {
-  role: 'urn:oasis:names:tc:xacml:2.0:subject:role',
-  id:   'urn:oasis:names:tc:xacml:1.0:subject:subject-id',
-  ip:   'urn:oasis:names:tc:xacml:1.0:subject:authn-locality:ip-address',
-  dns:  'urn:oasis:names:tc:xacml:1.0:subject:authn-locality:dns-name',
-};
-
 const RESOURCE_ATTR_IDS = [
   { key: 'resource-id', value: 'urn:oasis:names:tc:xacml:1.0:resource:resource-id',         labelKey: 'ne.resource.id' },
   { key: 'fhir',        value: 'http://hl7.org/fhir/resource-types',                         labelKey: 'ne.resource.fhir' },
@@ -358,100 +278,9 @@ const NodeEditor = (() => {
   }
 
   // ── Serialisierung: Canvas-Zustand → Policy-Datenmodell ─────────────────
-  // Wandelt die Knoten+Kanten des Node-Editors in das creator.js-kompatible
-  // Policy-Objekt um. Reihenfolge der Regeln ergibt sich aus der Y-Position
-  // der Knoten (oben → unten = erste → letzte Regel).
+  // Siehe node-graph.js. Liefert ein creator.js-kompatibles Policy-Objekt oder null.
   function _toPolicyModel() {
-    const pNode = _nodes.find(n => n.type === 'policy');
-    if (!pNode) return null;
-
-    let ruleNodes = _nodes.filter(n =>
-      n.type === 'rule' && _edges.some(e => e.fromId === pNode.id && e.toId === n.id)
-    );
-    if (ruleNodes.length === 0) ruleNodes = _nodes.filter(n => n.type === 'rule');
-
-    const rules = ruleNodes.map(rn => {
-      const children = _edges
-        .filter(e => e.fromId === rn.id)
-        .map(e => _nodes.find(n => n.id === e.toId))
-        .filter(Boolean);
-
-      const STR_EQ = 'urn:oasis:names:tc:xacml:1.0:function:string-equal';
-      const DT_STR = 'http://www.w3.org/2001/XMLSchema#string';
-
-      const matches = [];
-      children.filter(n => n.type === 'subject').forEach(s => {
-        const vt = s.data.valueType || 'simple';
-        matches.push({
-          cat: 'subject',
-          attributeId: SUBJECT_ATTR_IDS[s.data.attrType] || SUBJECT_ATTR_IDS.role,
-          matchId:   s.data.matchId  || STR_EQ,
-          dataType:  s.data.dataType || DT_STR,
-          valueType: vt,
-          value:       vt === 'simple' ? (s.data.value || '') : '',
-          cvCode:      s.data.cvCode       || '',
-          cvCodeSystem: s.data.cvCodeSystem || '',
-          iiRoot:      s.data.iiRoot       || '',
-        });
-      });
-      children.filter(n => n.type === 'action').forEach(a => {
-        const val = a.data.action === 'custom' ? (a.data.customAction||'') : (a.data.action||'read');
-        matches.push({
-          cat: 'action',
-          attributeId: a.data.attributeId || 'urn:oasis:names:tc:xacml:1.0:action:action-id',
-          matchId:   a.data.matchId  || STR_EQ,
-          dataType:  a.data.dataType || DT_STR,
-          valueType: 'simple', value: val,
-          cvCode: '', cvCodeSystem: '', iiRoot: '',
-        });
-      });
-      children.filter(n => n.type === 'resource').forEach(r => {
-        const vt = r.data.valueType || 'simple';
-        matches.push({
-          cat: 'resource',
-          attributeId: r.data.attributeId || 'urn:oasis:names:tc:xacml:1.0:resource:resource-id',
-          matchId:   r.data.matchId  || STR_EQ,
-          dataType:  r.data.dataType || DT_STR,
-          valueType: vt,
-          value:       r.data.wildcard ? '*' : (vt === 'simple' ? (r.data.identifier||'') : ''),
-          cvCode:      r.data.cvCode       || '',
-          cvCodeSystem: r.data.cvCodeSystem || '',
-          iiRoot:      r.data.iiRoot       || '',
-        });
-      });
-
-      const conds = children.filter(n => n.type === 'condition');
-      const conditionModels = conds.map(c => {
-        const isCustomFn = c.data.functionId === '__custom__' || (c.data.functionId && !NE_COND_FUNCTIONS.find(f => f.value === c.data.functionId));
-        return {
-          functionId:    isCustomFn ? (c.data.functionCustom || c.data.functionId || STR_EQ) : (c.data.functionId || STR_EQ),
-          functionCustom: c.data.functionCustom || '',
-          arg1Cat:     c.data.category   || 'urn:oasis:names:tc:xacml:1.0:subject-category:access-subject',
-          arg1AttrId:  c.data.attribute  || 'urn:oasis:names:tc:xacml:2.0:subject:role',
-          arg1DataType: c.data.arg1DataType || DT_STR,
-          arg2Value:    c.data.value     || '',
-          arg2DataType: c.data.arg2DataType || DT_STR,
-        };
-      });
-
-      return {
-        id: rn.data.name || rn.id, effect: rn.data.effect || 'Permit',
-        description: rn.data.description || '',
-        target: { groups: [{ matches }] },
-        conditions: conditionModels,
-        conditionOp: conds.length > 0 ? (conds[0].data.logic || 'AND') : 'AND',
-      };
-    });
-
-    return {
-      id:           pNode.data.name        || 'node-policy',
-      version:      pNode.data.version     || '2.0',
-      description:  pNode.data.description || '',
-      combiningAlg: pNode.data.combiningAlg ||
-                    'urn:oasis:names:tc:xacml:1.0:rule-combining-algorithm:deny-overrides',
-      target: { groups: [{ matches: [] }] },
-      rules,
-    };
+    return graphToPolicy({ nodes: _nodes, edges: _edges });
   }
 
   // ── Emit policy change ──────────────────────────────────────────────────
@@ -597,7 +426,8 @@ const NodeEditor = (() => {
       case 'policy': return `
         <div class="ne-field">
           <span class="ne-field-label">${esc(I18n.t('ne.field.policy.id'))}</span>
-          <input type="text" data-node="${id}" data-field="name" value="${esc(d.name)}">
+          <input type="text" data-node="${id}" data-field="name" value="${esc(d.name)}"
+            placeholder="${esc(I18n.t('creator.field.id.ph'))}">
         </div>
         <div class="ne-field">
           <span class="ne-field-label">${esc(I18n.t('ne.field.policy.desc'))}</span>
@@ -613,7 +443,8 @@ const NodeEditor = (() => {
         <div class="ne-field">
           <span class="ne-field-label">${esc(I18n.t('ne.field.policy.alg'))}</span>
           <select data-node="${id}" data-field="combiningAlg">${_algOpts(d.combiningAlg)}</select>
-        </div>`;
+        </div>
+        ${_groupsNotice('ne.notice.policyTarget', d.target?.groups)}`;
 
       case 'rule': return `
         <div class="ne-field">
@@ -632,7 +463,9 @@ const NodeEditor = (() => {
             <button class="ne-effect-btn${d.effect==='Deny'?' active-deny':''}"
               data-node="${id}" data-effect="Deny">&#x274C; ${esc(I18n.t('ne.effect.deny'))}</button>
           </div>
-        </div>`;
+        </div>
+        ${_groupsNotice('ne.notice.extraGroups', d.extraGroups)}
+        ${d.conditionExpr ? _notice('ne.notice.expression', exprText(d.conditionExpr)) : ''}`;
 
       case 'subject': return `
         <div class="ne-field">
@@ -642,23 +475,26 @@ const NodeEditor = (() => {
             <option value="id"   ${d.attrType==='id'  ?'selected':''}>${esc(I18n.t('ne.subject.id'))}</option>
             <option value="ip"   ${d.attrType==='ip'  ?'selected':''}>${esc(I18n.t('ne.subject.ip'))}</option>
             <option value="dns"  ${d.attrType==='dns' ?'selected':''}>${esc(I18n.t('ne.subject.dns'))}</option>
+            <option value="custom" ${d.attrType==='custom'?'selected':''}>${esc(I18n.t('creator.target.attrId.custom'))}</option>
           </select>
+          ${d.attrType === 'custom' ? _customAttrInput(id, d) : ''}
         </div>
         <div class="ne-field">
           <span class="ne-field-label">${esc(I18n.t('ne.field.value'))}</span>
           ${_matchValueInput(id, d, 'value')}
         </div>
-        ${_advMatchSection(id, d, true)}`;
+        ${_advMatchSection(id, d)}`;
 
       case 'action': return `
         <div class="ne-field">
           <span class="ne-field-label">${esc(I18n.t('ne.field.action.attrId'))}</span>
-          <select data-node="${id}" data-field="attributeId">
-            ${ACTION_ATTR_IDS.map(a =>
-              `<option value="${esc(a.value)}" ${d.attributeId===a.value?'selected':''}>${esc(I18n.t(a.labelKey))}</option>`
-            ).join('')}
-          </select>
+          ${_attrIdField(id, d, ACTION_ATTR_IDS)}
         </div>
+        ${(d.valueType || 'simple') !== 'simple' ? `
+        <div class="ne-field">
+          <span class="ne-field-label">${esc(I18n.t('ne.field.action'))}</span>
+          ${_matchValueInput(id, d, 'customAction')}
+        </div>` : `
         <div class="ne-field">
           <span class="ne-field-label">${esc(I18n.t('ne.field.action'))}</span>
           <select data-node="${id}" data-field="action">
@@ -674,27 +510,24 @@ const NodeEditor = (() => {
         <div class="ne-field">
           <span class="ne-field-label">${esc(I18n.t('ne.field.action.custom'))}</span>
           <input type="text" data-node="${id}" data-field="customAction" value="${esc(d.customAction)}">
-        </div>` : ''}
-        ${_advMatchSection(id, d, false)}`;
+        </div>` : ''}`}
+        ${_advMatchSection(id, d)}`;
 
       case 'resource': return `
         <div class="ne-field">
           <span class="ne-field-label">${esc(I18n.t('ne.field.resource.attrId'))}</span>
-          <select data-node="${id}" data-field="attributeId">
-            ${RESOURCE_ATTR_IDS.map(r =>
-              `<option value="${esc(r.value)}" ${d.attributeId===r.value?'selected':''}>${esc(I18n.t(r.labelKey))}</option>`
-            ).join('')}
-          </select>
+          ${_attrIdField(id, d, RESOURCE_ATTR_IDS)}
         </div>
         <div class="ne-field">
           <span class="ne-field-label">${esc(I18n.t('ne.field.resource.id'))}</span>
           ${_matchValueInput(id, d, 'identifier')}
         </div>
+        ${(d.valueType || 'simple') === 'simple' ? `
         <div class="ne-field ne-field-row">
           <input type="checkbox" id="ne-wc-${id}" data-node="${id}" data-field="wildcard" ${d.wildcard?'checked':''}>
           <label for="ne-wc-${id}" class="ne-field-label" style="margin:0;cursor:pointer">${esc(I18n.t('ne.field.resource.wildcard'))}</label>
-        </div>
-        ${_advMatchSection(id, d, true)}`;
+        </div>` : ''}
+        ${_advMatchSection(id, d)}`;
 
       case 'condition': {
         const isCustomFn = d.functionId === '__custom__' || (d.functionId && !NE_COND_FUNCTIONS.find(f => f.value === d.functionId));
@@ -758,20 +591,42 @@ const NodeEditor = (() => {
 
   // ── Advanced match field helpers ─────────────────────────────────────
 
-  function _matchIdOpts(current) {
-    const isCustom = current && current !== '__custom__' && !NE_MATCH_ID_OPTIONS.find(o => o.value === current);
-    return `<option value=""${!current ? ' selected' : ''}>${esc(I18n.t('creator.target.matchId.default'))}</option>` +
-      NE_MATCH_ID_OPTIONS.map(o =>
-        `<option value="${esc(o.value)}"${!isCustom && current === o.value ? ' selected' : ''}>${esc(o.label)}</option>`
-      ).join('') +
-      `<option value="__custom__"${isCustom ? ' selected' : ''}>${esc(I18n.t('creator.target.attrId.custom'))}</option>`;
+  // Hinweis auf Teile der Policy, die mitgeführt, hier aber nicht bearbeitet werden
+  function _notice(key, text) {
+    return `<div class="policy-notice">${esc(I18n.t(key))}<br><code>${esc(text)}</code></div>`;
   }
 
-  function _matchDtOpts(current) {
-    const isCustom = current && current !== '__custom__' && !NE_MATCH_DATATYPE_OPTIONS.find(o => o.value === current);
-    return `<option value=""${!current ? ' selected' : ''}>${esc(I18n.t('creator.target.dataType.default'))}</option>` +
-      NE_MATCH_DATATYPE_OPTIONS.map(o =>
-        `<option value="${esc(o.value)}"${!isCustom && current === o.value ? ' selected' : ''}>${esc(o.label)}</option>`
+  function _groupsNotice(key, groups) {
+    const active = activeGroups({ groups });
+    if (active.length === 0) return '';
+    const text = active.map(g => g.matches.map(matchValueText).filter(Boolean).join(' & '));
+    return _notice(key, text.join(` ${I18n.t('creator.target.op.or')} `));
+  }
+
+  function _customAttrInput(id, d) {
+    return `<input type="text" data-node="${id}" data-field="attributeId" class="ne-custom-input"
+      placeholder="${esc(I18n.t('creator.target.attrId.custom.ph'))}" value="${esc(d.attributeId || '')}">`;
+  }
+
+  // Auswahl der Attribut-ID. Eine ID außerhalb der Liste bleibt als eigener Eintrag erhalten.
+  function _attrIdField(id, d, options) {
+    const own = d.attributeId && !options.some(o => o.value === d.attributeId)
+      ? `<option value="${esc(d.attributeId)}" selected>${esc(d.attributeId)}</option>` : '';
+    return `<select data-node="${id}" data-field="attributeId">
+            ${options.map(o =>
+              `<option value="${esc(o.value)}" ${d.attributeId===o.value?'selected':''}>${esc(I18n.t(o.labelKey))}</option>`
+            ).join('')}${own}
+          </select>`;
+  }
+
+  const _isKnown = (options, current) => options.some(o => o.value === current);
+
+  // Optionen für MatchId und DataType: Standard, bekannte Werte, eigener Wert
+  function _defaultableOpts(options, current, defaultLabel) {
+    const isCustom = current && !_isKnown(options, current);
+    return `<option value=""${!current ? ' selected' : ''}>${esc(defaultLabel)}</option>` +
+      options.map(o =>
+        `<option value="${esc(o.value)}"${current === o.value ? ' selected' : ''}>${esc(o.label)}</option>`
       ).join('') +
       `<option value="__custom__"${isCustom ? ' selected' : ''}>${esc(I18n.t('creator.target.attrId.custom'))}</option>`;
   }
@@ -802,12 +657,20 @@ const NodeEditor = (() => {
     }
   }
 
+  // Eingabefeld für einen eigenen Wert von MatchId oder DataType
+  function _customInput(id, field, options, current, placeholder) {
+    if (!current || _isKnown(options, current)) return '';
+    return `<input type="text" data-node="${id}" data-field="${field}-custom" class="ne-custom-input"
+      placeholder="${esc(placeholder)}" value="${esc(current === '__custom__' ? '' : current)}">`;
+  }
+
   // Renders the collapsible advanced section for subject/action/resource nodes
-  function _advMatchSection(id, d, showValueType) {
-    const open   = !!d._advOpen;
-    const isCustomMatchId = d.matchId && d.matchId !== '__custom__' && !NE_MATCH_ID_OPTIONS.find(o => o.value === d.matchId);
-    const isCustomDataType = d.dataType && d.dataType !== '__custom__' && !NE_MATCH_DATATYPE_OPTIONS.find(o => o.value === d.dataType);
-    const hasContent = !!(d.matchId || d.dataType || (d.valueType && d.valueType !== 'simple'));
+  function _advMatchSection(id, d) {
+    const open       = !!d._advOpen;
+    const vt         = d.valueType || 'simple';
+    const hasContent = !!(d.matchId || d.dataType || vt !== 'simple' || d.mustBePresent);
+    const defaultFn  = I18n.t('creator.target.matchId.default',  { name: shortName(effectiveMatchId({ valueType: vt })) });
+    const defaultDt  = I18n.t('creator.target.dataType.default', { name: shortName(effectiveDataType({ valueType: vt })) });
     return `
       <div class="ne-adv-wrap">
         <button class="ne-adv-toggle${hasContent ? ' ne-adv-active' : ''}" type="button"
@@ -817,39 +680,46 @@ const NodeEditor = (() => {
         <div class="ne-adv-body" style="${open ? '' : 'display:none'}">
           <div class="ne-field">
             <span class="ne-field-label">${esc(I18n.t('creator.target.matchId.label'))}</span>
-            <select data-node="${id}" data-field="matchId">${_matchIdOpts(d.matchId)}</select>
-            ${isCustomMatchId ? `<input type="text" data-node="${id}" data-field="matchId-custom"
-              class="ne-custom-input" placeholder="${esc(I18n.t('creator.target.matchId.custom.ph'))}"
-              value="${esc(d.matchId)}">` : ''}
+            <select data-node="${id}" data-field="matchId">${_defaultableOpts(NE_MATCH_ID_OPTIONS, d.matchId, defaultFn)}</select>
+            ${_customInput(id, 'matchId', NE_MATCH_ID_OPTIONS, d.matchId, I18n.t('creator.target.matchId.custom.ph'))}
           </div>
           <div class="ne-field">
             <span class="ne-field-label">${esc(I18n.t('creator.target.dataType.label'))}</span>
-            <select data-node="${id}" data-field="dataType">${_matchDtOpts(d.dataType)}</select>
-            ${isCustomDataType ? `<input type="text" data-node="${id}" data-field="dataType-custom"
-              class="ne-custom-input" placeholder="${esc(I18n.t('creator.target.dataType.custom.ph'))}"
-              value="${esc(d.dataType)}">` : ''}
+            <select data-node="${id}" data-field="dataType">${_defaultableOpts(NE_MATCH_DATATYPE_OPTIONS, d.dataType, defaultDt)}</select>
+            ${_customInput(id, 'dataType', NE_MATCH_DATATYPE_OPTIONS, d.dataType, I18n.t('creator.target.dataType.custom.ph'))}
           </div>
-          ${showValueType ? `
           <div class="ne-field">
             <span class="ne-field-label">${esc(I18n.t('ne.adv.valueType'))}</span>
             <select data-node="${id}" data-field="valueType">
-              <option value="simple"${(d.valueType||'simple')==='simple'?' selected':''}>Simple</option>
-              <option value="cv"${d.valueType==='cv'?' selected':''}>CV (HL7 Coded Value)</option>
-              <option value="ii"${d.valueType==='ii'?' selected':''}>II (HL7 Instance Identifier)</option>
+              <option value="simple"${vt==='simple'?' selected':''}>Simple</option>
+              <option value="cv"${vt==='cv'?' selected':''}>CV (HL7 Coded Value)</option>
+              <option value="ii"${vt==='ii'?' selected':''}>II (HL7 Instance Identifier)</option>
             </select>
-          </div>` : ''}
+          </div>
+          <div class="ne-field ne-field-row">
+            <input type="checkbox" id="ne-mbp-${id}" data-node="${id}" data-field="mustBePresent" ${d.mustBePresent?'checked':''}>
+            <label for="ne-mbp-${id}" class="ne-field-label" style="margin:0;cursor:pointer">MustBePresent</label>
+          </div>
         </div>
       </div>`;
   }
 
   function _algOpts(current) {
-    return [
-      ['urn:oasis:names:tc:xacml:1.0:rule-combining-algorithm:deny-overrides',   'creator.alg.deny'  ],
-      ['urn:oasis:names:tc:xacml:1.0:rule-combining-algorithm:permit-overrides', 'creator.alg.permit'],
-      ['urn:oasis:names:tc:xacml:1.0:rule-combining-algorithm:first-applicable', 'creator.alg.first' ],
-    ].map(([v, k]) =>
-      `<option value="${esc(v)}" ${current===v?'selected':''}>${esc(I18n.t(k))}</option>`
-    ).join('');
+    const own = current && !_isKnown(RULE_COMBINING_ALGS, current)
+      ? `<option value="${esc(current)}" selected>${esc(shortName(current))}</option>` : '';
+    return RULE_COMBINING_ALGS.map(a =>
+      `<option value="${esc(a.value)}" ${current===a.value?'selected':''}>${esc(I18n.t(a.labelKey))}</option>`
+    ).join('') + own;
+  }
+
+  // Die Verknüpfung gilt für alle Bedingungen einer Regel
+  function _setLogic(ruleId, logic) {
+    for (const n of ruleChildren({ nodes: _nodes, edges: _edges }, ruleId).conditions) {
+      if (n.data.logic === logic) continue;
+      n.data.logic = logic;
+      const body = document.getElementById(`ne-body-${n.id}`);
+      if (body) body.innerHTML = _bodyHtml(n);
+    }
   }
 
   // ── Node / Edge mutations ──────────────────────────────────────────────
@@ -883,6 +753,9 @@ const NodeEditor = (() => {
     if (!ALLOWED_TARGETS[fn.type]?.includes(tn.type)) return;
     _pushHistory();
     _edges.push({ id: _uid(), fromId, toId });
+    if (tn.type === 'condition') {
+      _setLogic(fromId, ruleChildren({ nodes: _nodes, edges: _edges }, fromId).conditions[0].data.logic);
+    }
     _renderEdges();
     _emit();
   }
@@ -1195,8 +1068,6 @@ const NodeEditor = (() => {
       return; // no _emit needed, no policy change
     }
 
-    const prevValueType = node.data.valueType;
-
     // Handle custom sub-inputs (matchId-custom, dataType-custom)
     if (field === 'matchId-custom') {
       node.data.matchId = e.target.value;
@@ -1219,11 +1090,13 @@ const NodeEditor = (() => {
       else if (dt !== '' && dt !== '__custom__')                       node.data.valueType = 'simple';
     }
 
-    const needsRerender = field === 'action' || field === 'valueType' ||
+    if (field === 'logic') {
+      _edges.filter(edge => edge.toId === nodeId).forEach(edge => _setLogic(edge.fromId, node.data.logic));
+    }
+
+    const needsRerender = field === 'action' || field === 'attrType' || field === 'valueType' ||
       field === 'functionId' ||
-      (field === 'dataType' && node.data.valueType !== prevValueType) ||
-      (field === 'matchId' && e.target.value === '__custom__') ||
-      (field === 'dataType' && e.target.value === '__custom__');
+      field === 'dataType' || field === 'matchId';
 
     if (needsRerender) {
       const body = document.getElementById(`ne-body-${nodeId}`);
@@ -1347,6 +1220,7 @@ const NodeEditor = (() => {
     const STR_EQ    = 'urn:oasis:names:tc:xacml:1.0:function:string-equal';
     const DT_EQ     = 'urn:oasis:names:tc:xacml:1.0:function:dateTime-equal';
     const ENV_CAT   = 'urn:oasis:names:tc:xacml:3.0:attribute-category:environment';
+    const DT_TYPE   = 'http://www.w3.org/2001/XMLSchema#dateTime';
     const DT_ATTR   = 'urn:oasis:names:tc:xacml:1.0:environment:current-dateTime';
 
     switch (id) {
@@ -1407,7 +1281,8 @@ const NodeEditor = (() => {
               data: { name: 'time-permit', effect: 'Permit', color: '' } },
             { id: cId, type: 'condition', x: 660, y: 40,
               data: { category: ENV_CAT, attribute: DT_ATTR,
-                      functionId: DT_EQ, value: '2024-01-01T09:00:00', logic: 'AND', color: '' } },
+                      functionId: DT_EQ, value: '2024-01-01T09:00:00', logic: 'AND',
+                      arg1DataType: DT_TYPE, arg2DataType: DT_TYPE, color: '' } },
           ],
           edges: [
             { id: uid(), fromId: pId, toId: rId },
@@ -1898,6 +1773,7 @@ const NodeEditor = (() => {
 
   // shareHooks.hasWork():  Gibt es im Creator Arbeit, die ein Share-Link ersetzen würde?
   // shareHooks.onAccept(): Wird aufgerufen, bevor der Graph aus einem Share-Link übernommen wird.
+  // shareHooks.isCurrent(policy): Darf ein gespeicherter Graph mit diesem Inhalt übernommen werden?
   function init(container, onPolicyChange, onDownload, shareHooks) {
     destroy();
 
@@ -1921,9 +1797,13 @@ const NodeEditor = (() => {
         const saved = sessionStorage.getItem(NE_SESS_KEY);
         if (saved) {
           const s = sanitizeGraph(JSON.parse(saved));
-          _nodes = s.nodes;
-          _edges = s.edges;
-          restored = true;
+          const policy = graphToPolicy(s);
+          // Ein veralteter Graph darf neuere Eingaben aus dem Formular nicht ersetzen
+          if (policy && (!_shareHooks || _shareHooks.isCurrent(policy))) {
+            _nodes = s.nodes;
+            _edges = s.edges;
+            restored = true;
+          }
         }
       } catch (_) {}
     }
@@ -1996,87 +1876,7 @@ const NodeEditor = (() => {
 
   function setPolicy(policy) {
     if (!policy) return;
-
-    const pId = _uid();
-    const nodes = [{
-      id: pId, type: 'policy', x: 30, y: 60,
-      data: {
-        name:         policy.id          || 'meine-policy',
-        version:      policy.version     || '2.0',
-        description:  policy.description || '',
-        combiningAlg: policy.combiningAlg ||
-                      'urn:oasis:names:tc:xacml:1.0:rule-combining-algorithm:deny-overrides',
-      },
-    }];
-    const edges = [];
-
-    let ruleY = 40;
-    (policy.rules || []).forEach(rule => {
-      const rId = _uid();
-      nodes.push({ id: rId, type: 'rule', x: 340, y: ruleY,
-        data: { name: rule.id || 'regel', description: rule.description || '', effect: rule.effect || 'Permit' } });
-      edges.push({ id: _uid(), fromId: pId, toId: rId });
-
-      let childY = ruleY;
-      const matches = rule.target?.groups?.[0]?.matches || [];
-
-      matches.filter(m => m.cat === 'subject').forEach(s => {
-        const nId = _uid();
-        let attrType = 'id';
-        if (s.attributeId?.includes('role'))  attrType = 'role';
-        if (s.attributeId?.includes('group')) attrType = 'group';
-        if (s.attributeId?.includes('email')) attrType = 'email';
-        nodes.push({ id: nId, type: 'subject', x: 660, y: childY,
-          data: { attrType, operator: 'eq', value: s.value || '' } });
-        edges.push({ id: _uid(), fromId: rId, toId: nId });
-        childY += 180;
-      });
-
-      matches.filter(m => m.cat === 'action').forEach(a => {
-        const nId = _uid();
-        const known = ['read','write','delete','execute','*'];
-        const act   = known.includes(a.value) ? a.value : 'custom';
-        nodes.push({ id: nId, type: 'action', x: 660, y: childY,
-          data: {
-            attributeId:  a.attributeId || 'urn:oasis:names:tc:xacml:1.0:action:action-id',
-            action:       act,
-            customAction: act === 'custom' ? (a.value||'') : '',
-          } });
-        edges.push({ id: _uid(), fromId: rId, toId: nId });
-        childY += 170;
-      });
-
-      matches.filter(m => m.cat === 'resource').forEach(r => {
-        const nId = _uid();
-        nodes.push({ id: nId, type: 'resource', x: 660, y: childY,
-          data: {
-            attributeId: r.attributeId || 'urn:oasis:names:tc:xacml:1.0:resource:resource-id',
-            identifier:  r.value === '*' ? '' : (r.value||''),
-            wildcard:    r.value === '*',
-          } });
-        edges.push({ id: _uid(), fromId: rId, toId: nId });
-        childY += 180;
-      });
-
-      (rule.conditions || []).forEach(c => {
-        const nId = _uid();
-        nodes.push({ id: nId, type: 'condition', x: 660, y: childY,
-          data: {
-            category:   c.arg1Cat   || 'urn:oasis:names:tc:xacml:1.0:subject-category:access-subject',
-            attribute:  c.arg1AttrId || '',
-            functionId: c.functionId || 'urn:oasis:names:tc:xacml:1.0:function:string-equal',
-            value:      c.arg2Value  || '',
-            logic:      rule.conditionOp || 'AND',
-          } });
-        edges.push({ id: _uid(), fromId: rId, toId: nId });
-        childY += 240;
-      });
-
-      ruleY = Math.max(ruleY + 250, childY + 30);
-    });
-
-    _nodes   = nodes;
-    _edges   = edges;
+    ({ nodes: _nodes, edges: _edges } = policyToGraph(policy, _uid));
     _history = [];
     _histIdx = -1;
     _pushHistory();
@@ -2087,6 +1887,11 @@ const NodeEditor = (() => {
       // so the DOM has finalised its dimensions.
       requestAnimationFrame(_fitView);
     }
+  }
+
+  // Zeigt der Graph bereits genau diese Policy?
+  function matches(policy) {
+    return JSON.stringify(_toPolicyModel()) === JSON.stringify(sanitizePolicy(policy));
   }
 
   // ── Public: apply evaluation trace (Phase 3 simulator) ───────────────
@@ -2113,48 +1918,26 @@ const NodeEditor = (() => {
     }
 
     // Highlight rule nodes and their connected child nodes
-    for (const rt of (traceResult.ruleTraces || [])) {
-      const ruleNode = _nodes.find(n => n.type === 'rule' && n.data && n.data.id === rt.ruleId);
-      if (!ruleNode) continue;
-
-      const ruleEl  = document.getElementById(`ne-node-${ruleNode.id}`);
-      const ruleCls = rt.skipped       ? 'ne-trace-skip'
-                    : rt.decision === 'Permit' ? 'ne-trace-permit'
-                    : rt.decision === 'Deny'   ? 'ne-trace-deny'
-                    : 'ne-trace-na';
-      if (ruleEl) ruleEl.classList.add(ruleCls);
-
-      // Find child nodes connected from this rule node
-      const childEdges = _edges.filter(e => e.fromId === ruleNode.id);
-      for (const edge of childEdges) {
-        const childNode = _nodes.find(n => n.id === edge.toId);
-        if (!childNode) continue;
-        const childEl = document.getElementById(`ne-node-${childNode.id}`);
-        if (!childEl) continue;
-
-        let childCls = 'ne-trace-na';
-        if (rt.skipped) {
-          childCls = 'ne-trace-skip';
-        } else if (childNode.type === 'subject') {
-          const checks = rt.targetChecks.filter(c => c.cat === 'subject');
-          childCls = checks.length === 0 ? (rt.targetMatch ? 'ne-trace-permit' : 'ne-trace-na')
-                   : checks.every(c => c.match) ? 'ne-trace-permit' : 'ne-trace-deny';
-        } else if (childNode.type === 'action') {
-          const checks = rt.targetChecks.filter(c => c.cat === 'action');
-          childCls = checks.length === 0 ? (rt.targetMatch ? 'ne-trace-permit' : 'ne-trace-na')
-                   : checks.every(c => c.match) ? 'ne-trace-permit' : 'ne-trace-deny';
-        } else if (childNode.type === 'resource') {
-          const checks = rt.targetChecks.filter(c => c.cat === 'resource');
-          childCls = checks.length === 0 ? (rt.targetMatch ? 'ne-trace-permit' : 'ne-trace-na')
-                   : checks.every(c => c.match) ? 'ne-trace-permit' : 'ne-trace-deny';
-        } else if (childNode.type === 'condition') {
-          const checks = rt.conditionChecks || [];
-          childCls = checks.length === 0 ? 'ne-trace-na'
-                   : checks.every(c => c.match) ? 'ne-trace-permit' : 'ne-trace-deny';
-        }
-        childEl.classList.add(childCls);
-      }
-    }
+    const graph    = { nodes: _nodes, edges: _edges };
+    const classFor = match => (match === true ? 'ne-trace-permit' : match === false ? 'ne-trace-deny' : 'ne-trace-na');
+    const mark     = (node, cls) => document.getElementById(`ne-node-${node.id}`)?.classList.add(cls);
+    policyRuleNodes(graph).forEach((ruleNode, i) => {
+      const rt = traceResult.ruleTraces[i];
+      if (!rt) return;
+      mark(ruleNode, rt.skipped            ? 'ne-trace-skip'
+                   : rt.decision === 'Permit' ? 'ne-trace-permit'
+                   : rt.decision === 'Deny'   ? 'ne-trace-deny'
+                   : 'ne-trace-na');
+      const { matches: matchNodes, conditions } = ruleChildren(graph, ruleNode.id);
+      matchNodes.forEach((n, index) => {
+        const check = rt.targetChecks.find(c => c.group === 0 && c.index === index);
+        mark(n, rt.skipped ? 'ne-trace-skip' : classFor(check?.match));
+      });
+      conditions.forEach((n, index) => {
+        const check = rt.conditionChecks.find(c => c.index === index);
+        mark(n, rt.skipped ? 'ne-trace-skip' : classFor(check?.match));
+      });
+    });
   }
 
   function clearTrace() {
@@ -2193,7 +1976,7 @@ const NodeEditor = (() => {
     try { sessionStorage.removeItem(NE_SESS_KEY); } catch (_) {}
   }
 
-  return { init, setPolicy, refresh, destroy, clearSession, setTraceResult, clearTrace };
+  return { init, setPolicy, matches, refresh, destroy, clearSession, setTraceResult, clearTrace };
 })();
 
 export { NodeEditor };

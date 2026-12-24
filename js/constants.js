@@ -21,7 +21,8 @@ function _makeCombiningAlgs(type) {
 }
 
 // Rule-Combining-Algorithmen — für <Policy RuleCombiningAlgId="...">
-const RULE_COMBINING_ALGS = _makeCombiningAlgs('rule');
+// „only-one-applicable" gibt es nur für Policies.
+const RULE_COMBINING_ALGS = _makeCombiningAlgs('rule').filter(a => a.labelKey !== 'creator.alg.only');
 
 // Policy-Combining-Algorithmen — für <PolicySet PolicyCombiningAlgId="...">
 const POLICY_COMBINING_ALGS = _makeCombiningAlgs('policy');
@@ -66,6 +67,16 @@ const CONDITION_DATA_TYPES = [
   { label: 'CE (HL7) – Coded with Equivalents',   value: 'urn:hl7-org:v3#CE' },
   { label: 'CS (HL7) – Coded Simple Value',       value: 'urn:hl7-org:v3#CS' },
 ];
+
+// Zuordnung DataType → passende XACML „one-and-only"-Bag-Funktion.
+// Beim XML-Export umschließt sie den Designator einer Condition, da XACML verlangt,
+// dass Bag-Attribute auf einen Einzelwert reduziert werden.
+const ONE_AND_ONLY_FN = Object.fromEntries(
+  ['string', 'integer', 'boolean', 'anyURI', 'date', 'dateTime'].map(t => [
+    `http://www.w3.org/2001/XMLSchema#${t}`,
+    `urn:oasis:names:tc:xacml:1.0:function:${t}-one-and-only`,
+  ])
+);
 
 // ── Match ID Options ──────────────────────────────────────────────────────
 // XACML-Funktionen für Target-Match-Vergleiche (<SubjectMatch MatchId="...">)
@@ -118,16 +129,11 @@ const ATTR_ID_OPTIONS = {
 };
 
 // ── Category-URI → Request-Key ────────────────────────────────────────────
-// Konvertiert XACML-Category-URIs in einfache Request-Schlüssel.
+// Konvertiert die vier XACML-Standardkategorien in einfache Request-Schlüssel, sonst ''.
 // Beispiel: 'urn:oasis:names:tc:xacml:3.0:attribute-category:action' → 'action'
-// Wird im Simulator und Node-Editor verwendet.
 function condCatToKey(catUri) {
-  if (!catUri) return 'subject';
-  if (catUri.includes('access-subject') || catUri.includes(':subject:')) return 'subject';
-  if (catUri.includes(':resource'))    return 'resource';
-  if (catUri.includes(':action'))      return 'action';
-  if (catUri.includes(':environment')) return 'environment';
-  return 'subject';
+  const index = CONDITION_CATEGORIES.findIndex(c => c.value === catUri);
+  return ['subject', 'resource', 'action', 'environment'][index] || '';
 }
 
 export {
@@ -136,6 +142,7 @@ export {
   CONDITION_FUNCTIONS,
   CONDITION_CATEGORIES,
   CONDITION_DATA_TYPES,
+  ONE_AND_ONLY_FN,
   MATCH_ID_OPTIONS,
   MATCH_DATATYPE_OPTIONS,
   ATTR_ID_OPTIONS,

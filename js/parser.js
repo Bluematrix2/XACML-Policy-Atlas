@@ -79,165 +79,165 @@ function descendantByName(el, localName) {
 
 const XACMLParser = (() => {
 
+  // Kategorien der XACML-2.0-Elemente (3.0 nennt die Kategorie im Attribut „Category")
+  const CATEGORY_URI = {
+    subject:     'urn:oasis:names:tc:xacml:1.0:subject-category:access-subject',
+    resource:    'urn:oasis:names:tc:xacml:3.0:attribute-category:resource',
+    action:      'urn:oasis:names:tc:xacml:3.0:attribute-category:action',
+    environment: 'urn:oasis:names:tc:xacml:3.0:attribute-category:environment',
+  };
+  const DESIGNATOR_CATEGORY = {
+    SubjectAttributeDesignator:     'subject',
+    ResourceAttributeDesignator:    'resource',
+    ActionAttributeDesignator:      'action',
+    EnvironmentAttributeDesignator: 'environment',
+  };
+  const NODE_TYPE = { subject: 'SubjectAttr', resource: 'ResourceAttr', action: 'ActionAttr', environment: 'EnvAttr' };
+
+  // Elemente, die die Darstellung nicht auswertet. Kommen sie vor, zeigt die Ansicht einen Hinweis.
+  const NOT_REPRESENTED = new Set([
+    'PolicyIdReference', 'PolicySetIdReference', 'AttributeSelector',
+    'VariableDefinition', 'VariableReference',
+    'Obligations', 'ObligationExpressions', 'AdviceExpressions', 'PolicyIssuer',
+    'CombinerParameters', 'RuleCombinerParameters', 'PolicyCombinerParameters', 'PolicySetCombinerParameters',
+  ]);
+
   // Liest den Wert eines <AttributeValue>-Elements aus.
   // Unterstützt die HL7-Typen CV (CodedValue) und II (InstanceIdentifier)
   // sowie Standard-XACML-Typen (string, anyURI).
+  // dataType ist die Kurzform für die Anzeige, dataTypeUri der Originalwert.
   function parseAttributeValue(avEl) {
-    if (!avEl) return { dataType: 'string', value: '' };
-    const dataType = avEl.getAttribute('DataType') || '';
+    if (!avEl) return { dataType: 'string', dataTypeUri: '', value: '' };
+    const dataTypeUri = avEl.getAttribute('DataType') || '';
 
     // HL7 Coded Value — enthält ein <CodedValue code="..." codeSystem="...">-Element
-    if (dataType.includes('CV')) {
-      const cv = descendantByName(avEl, 'CodedValue');
-      if (cv) {
-        return {
-          dataType: 'CV',
-          code: cv.getAttribute('code') || '',
-          codeSystem: cv.getAttribute('codeSystem') || ''
-        };
-      }
+    const cv = descendantByName(avEl, 'CodedValue');
+    if (cv) {
+      return {
+        dataType: 'CV',
+        dataTypeUri,
+        code: cv.getAttribute('code') || '',
+        codeSystem: cv.getAttribute('codeSystem') || ''
+      };
     }
 
     // HL7 Instance Identifier — root='*' bedeutet Wildcard (trifft auf alle zu)
-    if (dataType.includes('II')) {
-      const ii = descendantByName(avEl, 'InstanceIdentifier');
-      if (ii) {
-        const root = ii.getAttribute('root') || '';
-        return { dataType: 'II', root, isWildcard: root === '*' };
-      }
+    const ii = descendantByName(avEl, 'InstanceIdentifier');
+    if (ii) {
+      const root      = ii.getAttribute('root') || '';
+      const extension = ii.getAttribute('extension') || '';
+      return { dataType: 'II', dataTypeUri, root, extension, isWildcard: root === '*' && !extension };
     }
 
     return {
-      dataType: dataType.includes('anyURI') ? 'anyURI' : 'string',
-      value: (avEl.textContent || '').trim()
+      dataType: dataTypeUri.includes('anyURI') ? 'anyURI' : 'string',
+      dataTypeUri,
+      value: (avEl.textContent || '').trim(),
+      hasMarkup: avEl.children.length > 0, // unbekannter strukturierter Wert
     };
+  }
+
+  // Ordnet eine Category-URI einer der vier Standardkategorien zu ('' = unbekannt).
+  function categoryKey(uri) {
+    return ['subject', 'resource', 'action', 'environment'].find(k => uri.includes(k)) || '';
   }
 
   function parseDesignator(el) {
-    if (!el) return { attributeId: '', dataType: '' };
+    if (!el) return { attributeId: '', dataType: '', cat: '', category: '', issuer: '', mustBePresent: false };
+    const named    = DESIGNATOR_CATEGORY[el.localName];
+    const category = named
+      ? (el.getAttribute('SubjectCategory') || CATEGORY_URI[named])
+      : (el.getAttribute('Category') || '');
     return {
-      attributeId: el.getAttribute('AttributeId') || '',
-      dataType:    el.getAttribute('DataType') || ''
+      attributeId:   el.getAttribute('AttributeId') || '',
+      dataType:      el.getAttribute('DataType') || '',
+      cat:           named || categoryKey(category),
+      category,
+      issuer:        el.getAttribute('Issuer') || el.getAttribute('SubjectIssuer') || '',
+      mustBePresent: ['true', '1'].includes(el.getAttribute('MustBePresent')),
     };
   }
 
+  const isDesignator = el => el.localName === 'AttributeDesignator' || Object.hasOwn(DESIGNATOR_CATEGORY, el.localName);
+
   function parseMatch(matchEl) {
-    const matchId = matchEl.getAttribute('MatchId') || '';
-    const avEl    = childByName(matchEl, 'AttributeValue');
-    const value   = parseAttributeValue(avEl);
-
-    let designator = { attributeId: '', dataType: '' };
-    for (const child of matchEl.children) {
-      const ln = child.localName;
-      if (ln === 'SubjectAttributeDesignator' ||
-          ln === 'ResourceAttributeDesignator' ||
-          ln === 'ActionAttributeDesignator' ||
-          ln === 'AttributeDesignator') {
-        designator = parseDesignator(child);
-        break;
-      }
-    }
-
-    return { matchId, value, designator };
+    const designator = parseDesignator([...matchEl.children].find(isDesignator));
+    return {
+      matchId: matchEl.getAttribute('MatchId') || '',
+      value:   parseAttributeValue(childByName(matchEl, 'AttributeValue')),
+      designator,
+      cat:     designator.cat,
+    };
   }
 
   function parseMatchGroup(containerEl, matchLocalName) {
     return childrenByName(containerEl, matchLocalName).map(parseMatch);
   }
 
+  // XACML 2.0: Container → [Gruppe, Match]
+  const TARGET_20 = {
+    Subjects:     ['Subject',     'SubjectMatch'],
+    Resources:    ['Resource',    'ResourceMatch'],
+    Actions:      ['Action',      'ActionMatch'],
+    Environments: ['Environment', 'EnvironmentMatch'],
+  };
+
+  // Ergebnis:
+  //   anyOf[]           alle Einträge müssen zutreffen (UND)
+  //   anyOf[i][]        mindestens eine Gruppe muss zutreffen (ODER)
+  //   anyOf[i][j][]     alle Matches der Gruppe müssen zutreffen (UND)
+  // subjects/resources/actions/environments sind daraus abgeleitete Listen je Kategorie
+  // für Zusammenfassungen. Die genaue Verknüpfung steht nur in anyOf.
   function parseTarget(targetEl) {
     if (!targetEl) return null;
-    const result = { subjects: [], resources: [], actions: [] };
-
-    const subjectsEl  = childByName(targetEl, 'Subjects');
-    const resourcesEl = childByName(targetEl, 'Resources');
-    const actionsEl   = childByName(targetEl, 'Actions');
-
-    if (subjectsEl) {
-      result.subjects = childrenByName(subjectsEl, 'Subject')
-        .map(s => parseMatchGroup(s, 'SubjectMatch'));
-    }
-    if (resourcesEl) {
-      result.resources = childrenByName(resourcesEl, 'Resource')
-        .map(r => parseMatchGroup(r, 'ResourceMatch'));
-    }
-    if (actionsEl) {
-      result.actions = childrenByName(actionsEl, 'Action')
-        .map(a => parseMatchGroup(a, 'ActionMatch'));
-    }
-
-    if (!subjectsEl && !resourcesEl && !actionsEl) {
-      for (const anyOf of childrenByName(targetEl, 'AnyOf')) {
-        for (const allOf of childrenByName(anyOf, 'AllOf')) {
-          for (const matchEl of childrenByName(allOf, 'Match')) {
-            const m = parseMatch(matchEl);
-            let designatorLocalName = '';
-            let category = '';
-            for (const child of matchEl.children) {
-              if (child.localName.includes('Designator')) {
-                designatorLocalName = child.localName;
-                category = child.getAttribute('Category') || '';
-                break;
-              }
-            }
-            // XACML 2.0: named designators carry the category in their element name
-            if (designatorLocalName.includes('Subject'))        result.subjects.push([m]);
-            else if (designatorLocalName.includes('Resource'))  result.resources.push([m]);
-            else if (designatorLocalName.includes('Action'))    result.actions.push([m]);
-            // XACML 3.0: generic AttributeDesignator — category is in the Category attribute
-            else if (category.includes('subject'))   result.subjects.push([m]);
-            else if (category.includes('resource'))  result.resources.push([m]);
-            else if (category.includes('action'))    result.actions.push([m]);
-            // environment category: store separately if present
-            else if (category.includes('environment')) {
-              result.environments = result.environments || [];
-              result.environments.push([m]);
-            }
-          }
-        }
+    const anyOf = [];
+    for (const child of targetEl.children) {
+      if (Object.hasOwn(TARGET_20, child.localName)) {
+        const [group, match] = TARGET_20[child.localName];
+        anyOf.push(childrenByName(child, group).map(g => parseMatchGroup(g, match)));
+      } else if (child.localName === 'AnyOf') {
+        anyOf.push(childrenByName(child, 'AllOf').map(a => parseMatchGroup(a, 'Match')));
       }
     }
 
-    return result;
+    const byCategory = cat => anyOf.flat()
+      .map(group => group.filter(m => m.cat === cat))
+      .filter(group => group.length > 0);
+    return {
+      anyOf,
+      subjects:     byCategory('subject'),
+      resources:    byCategory('resource'),
+      actions:      byCategory('action'),
+      environments: byCategory('environment'),
+    };
   }
 
-  // Parst ein <Apply>-Element rekursiv. Apply-Elemente bilden den Ausdrucksbaum
-  // einer XACML-Condition (z. B. string-equal(subject-id, "admin")).
-  function parseApply(applyEl) {
-    const functionId = applyEl.getAttribute('FunctionId') || '';
-    const args = [];
-    for (const child of applyEl.children) {
-      const ln = child.localName;
-      if (ln === 'Apply') {
-        args.push({ nodeType: 'Apply', ...parseApply(child) });
-      } else if (ln === 'Function') {
-        args.push({ nodeType: 'Function', functionId: child.getAttribute('FunctionId') || '' });
-      } else if (ln === 'SubjectAttributeDesignator') {
-        args.push({ nodeType: 'SubjectAttr', ...parseDesignator(child) });
-      } else if (ln === 'ResourceAttributeDesignator') {
-        args.push({ nodeType: 'ResourceAttr', ...parseDesignator(child) });
-      } else if (ln === 'ActionAttributeDesignator') {
-        args.push({ nodeType: 'ActionAttr', ...parseDesignator(child) });
-      } else if (ln === 'AttributeDesignator') {
-        // XACML 3.0 generic designator — map to nodeType via Category attribute
-        const category = child.getAttribute('Category') || '';
-        if (category.includes('subject'))        args.push({ nodeType: 'SubjectAttr',   ...parseDesignator(child) });
-        else if (category.includes('resource'))  args.push({ nodeType: 'ResourceAttr',  ...parseDesignator(child) });
-        else if (category.includes('action'))    args.push({ nodeType: 'ActionAttr',    ...parseDesignator(child) });
-        else if (category.includes('environment')) args.push({ nodeType: 'EnvAttr',     ...parseDesignator(child) });
-        else                                     args.push({ nodeType: 'Attr',           ...parseDesignator(child) });
-      } else if (ln === 'AttributeValue') {
-        args.push({ nodeType: 'Value', ...parseAttributeValue(child) });
-      }
+  // Parst einen Ausdruck einer Condition rekursiv zu einem Baum
+  // (z. B. string-equal(subject-id, "admin")).
+  function parseExpression(el) {
+    if (el.localName === 'Apply')          return parseApply(el);
+    if (el.localName === 'Function')       return { nodeType: 'Function', functionId: el.getAttribute('FunctionId') || '' };
+    if (el.localName === 'AttributeValue') return { nodeType: 'Value', ...parseAttributeValue(el) };
+    if (isDesignator(el)) {
+      const d = parseDesignator(el);
+      return { nodeType: NODE_TYPE[d.cat] || 'Attr', ...d };
     }
-    return { functionId, args };
+    return { nodeType: 'Unsupported', name: el.localName };
+  }
+
+  function parseApply(applyEl) {
+    return {
+      nodeType:   'Apply',
+      functionId: applyEl.getAttribute('FunctionId') || '',
+      args:       [...applyEl.children].filter(c => c.localName !== 'Description').map(parseExpression),
+    };
   }
 
   function parseCondition(condEl) {
     if (!condEl) return null;
-    const applyEl = childByName(condEl, 'Apply');
-    if (!applyEl) return null;
-    return parseApply(applyEl);
+    // Ältere Schreibweise: Die Funktion steht direkt an <Condition FunctionId="...">
+    if (condEl.hasAttribute('FunctionId')) return parseApply(condEl);
+    return condEl.children.length > 0 ? parseExpression(condEl.children[0]) : null;
   }
 
   function parseRule(ruleEl) {
@@ -250,15 +250,33 @@ const XACMLParser = (() => {
     return { ruleId, effect, description, target, condition };
   }
 
-  // Parse a single <Policy> child element (used by PolicySet handling)
-  function parsePolicyEl(policyEl) {
-    const policyId    = policyEl.getAttribute('PolicyId') || '';
-    const algorithm   = policyEl.getAttribute('RuleCombiningAlgId') || '';
-    const descEl      = childByName(policyEl, 'Description');
-    const description = descEl ? (descEl.textContent || '').trim() : '';
-    const target      = parseTarget(childByName(policyEl, 'Target'));
-    const rules       = childrenByName(policyEl, 'Rule').map(parseRule);
-    return { policyId, algorithm, description, target, rules };
+  // Parst ein <Policy>- oder <PolicySet>-Element. PolicySets können verschachtelt sein.
+  function parsePolicyEl(el) {
+    const isSet  = el.localName === 'PolicySet';
+    const descEl = childByName(el, 'Description');
+    const result = {
+      rootElement: el.localName,
+      policyId:    el.getAttribute(isSet ? 'PolicySetId' : 'PolicyId') || '',
+      algorithm:   el.getAttribute(isSet ? 'PolicyCombiningAlgId' : 'RuleCombiningAlgId') || '',
+      description: descEl ? (descEl.textContent || '').trim() : '',
+      target:      parseTarget(childByName(el, 'Target')),
+      rules:       isSet ? [] : childrenByName(el, 'Rule').map(parseRule),
+    };
+    if (isSet) {
+      result.policies = [...el.children]
+        .filter(c => c.localName === 'Policy' || c.localName === 'PolicySet')
+        .map(parsePolicyEl);
+    }
+    return result;
+  }
+
+  // Zählt Elemente, die im Ergebnis fehlen: { Elementname: Anzahl }
+  function countNotRepresented(root) {
+    const counts = {};
+    for (const el of root.getElementsByTagNameNS(root.namespaceURI, '*')) {
+      if (NOT_REPRESENTED.has(el.localName)) counts[el.localName] = (counts[el.localName] || 0) + 1;
+    }
+    return counts;
   }
 
   // Haupteinstiegspunkt: parst einen XACML-XML-String und gibt ein
@@ -280,27 +298,23 @@ const XACMLParser = (() => {
       throw new Error(`Kein <Policy>- oder <PolicySet>-Element gefunden (gefunden: <${rootName}>)`);
     }
 
-    const ns          = root.namespaceURI || '';
-    const version     = ns.includes('2.0') ? '2.0' : '3.0';
-    const descEl      = childByName(root, 'Description');
-    const description = descEl ? (descEl.textContent || '').trim() : '';
-    const target      = parseTarget(childByName(root, 'Target'));
-
-    if (rootName === 'PolicySet') {
-      const policyId  = root.getAttribute('PolicySetId') || filename;
-      const algorithm = root.getAttribute('PolicyCombiningAlgId') || '';
-      const policies  = childrenByName(root, 'Policy').map(parsePolicyEl);
-      return { policyId, filename, version, algorithm, description, target, rootElement: 'PolicySet', policies, rules: [] };
-    }
-
-    // rootName === 'Policy'
-    const policyId  = root.getAttribute('PolicyId') || filename;
-    const algorithm = root.getAttribute('RuleCombiningAlgId') || '';
-    const rules     = childrenByName(root, 'Rule').map(parseRule);
-    return { policyId, filename, version, algorithm, description, target, rootElement: 'Policy', rules };
+    const ns     = root.namespaceURI || '';
+    const policy = parsePolicyEl(root);
+    return {
+      ...policy,
+      policyId:       policy.policyId || filename,
+      filename,
+      version:        ns.includes('2.0') ? '2.0' : '3.0',
+      notRepresented: countNotRepresented(root),
+    };
   }
 
   return { parse };
 })();
 
-export { esc, safeColor, isLightColor, lastSegment, childrenByName, childByName, descendantByName, XACMLParser };
+// Alle Regeln einer Policy, bei einem PolicySet auch die der eingebetteten Policies
+function collectRules(policy) {
+  return policy.policies ? policy.policies.flatMap(collectRules) : policy.rules;
+}
+
+export { esc, safeColor, isLightColor, lastSegment, childrenByName, childByName, descendantByName, collectRules, XACMLParser };

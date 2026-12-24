@@ -13,14 +13,14 @@ import {
   condCatToKey    as _condCatToKey,
 } from './constants.js';
 import { checkFile, MAX_JSON_SIZE, ALLOWED_JSON_EXT } from './files.js';
-import { DECISIONS, isPlainObject, toText } from './policy-model.js';
+import { DECISIONS, isPlainObject, toText, activeConditions, conditionFunction, shortName } from './policy-model.js';
+import { REQUEST_CATEGORIES, emptyRequest, addAttribute, evaluatePolicy } from './evaluator.js';
 
 const SIM_HIST_KEY  = 'xacml-sim-history';
 const SIM_TESTS_KEY = 'xacml-sim-tests';
 const MAX_HISTORY   = 10;
 const MAX_TESTS     = 500;
 const REGEX_TIMEOUT = 500; // ms, danach gilt ein regulärer Ausdruck als nicht auswertbar
-const REQUEST_CATEGORIES = ['subject', 'resource', 'action', 'environment'];
 
 // ── Regulärer Ausdruck mit Zeitlimit ────────────────────────────────────
 // Der Ausdruck stammt aus der Policy und kann exponentiell lange laufen.
@@ -171,276 +171,60 @@ const PolicySimulator = (() => {
     try { sessionStorage.setItem(SIM_TESTS_KEY, JSON.stringify(_tests)); } catch { /* ignore */ }
   }
 
-  // ── Evaluation Engine ─────────────────────────────────────────────────
-
-  // cat-Schlüssel ('subject'|'resource'|'action'|'environment') entspricht direkt
-  // dem Request-Objekt-Schlüssel — kein Switch nötig.
-  function _getRequestAttrs(request, cat) {
-    return Object.hasOwn(request, cat) ? request[cat] : Object.create(null);
-  }
-
-  // Leerer Request. Attribut-IDs sind freie Texte, deshalb ohne Prototyp.
-  function _emptyRequest() {
-    return {
-      subject:     Object.create(null),
-      resource:    Object.create(null),
-      action:      Object.create(null),
-      environment: Object.create(null),
-    };
-  }
-
-  // _condCatToKey → importiert aus constants.js
-
-  // Führt einen einzelnen Attribut-Vergleich durch.
-  // fnUri: vollständige XACML-Funktions-URI (letzter Abschnitt wird als Operator genutzt).
-  // actual: Wert aus dem Request, expected: Wert aus der Policy.
-  async function _matchFn(fnUri, actual, expected) {
-    const fn = (fnUri || 'string-equal').split(':').pop();
-    const a  = String(actual  ?? '').trim();
-    const e  = String(expected ?? '').trim();
-    switch (fn) {
-      case 'string-equal':                   return a === e;
-      case 'string-equal-ignore-case':       return a.toLowerCase() === e.toLowerCase();
-      case 'CV-equal':                       return a.toLowerCase() === e.toLowerCase();
-      case 'II-equal':                       return a.toLowerCase() === e.toLowerCase();
-      case 'integer-equal':                  return !isNaN(a) && !isNaN(e) && parseInt(a, 10) === parseInt(e, 10);
-      case 'double-equal':                   return !isNaN(a) && !isNaN(e) && parseFloat(a) === parseFloat(e);
-      case 'anyURI-equal':                   return a === e;
-      case 'date-equal':                     return a === e;
-      case 'dateTime-equal':                 return a === e;
-      case 'boolean-equal':                  return a.toLowerCase() === e.toLowerCase();
-      case 'string-at-least-one-member-of':
-      case 'string-is-in':                   return e.split(',').map(s => s.trim()).includes(a);
-      case 'string-regexp-match':
-        return (await RegexRunner.test(e, a)) === true;
-      default:                               return a === e;
-    }
-  }
-
-  async function _evaluateTarget(target, request) {
-    if (!target || !target.groups || target.groups.length === 0) {
-      return { match: true, checks: [] };
-    }
-
-    const allChecks    = [];
-    let anyGroupMatch  = false;
-
-    for (const group of target.groups) {
-      if (!group.matches || group.matches.length === 0) { anyGroupMatch = true; continue; }
-
-      let groupMatch = true;
-      for (const m of group.matches) {
-        const hasValue = m.value || m.cvCode || m.iiRoot;
-        if (!hasValue) continue; // empty match row = skip
-
-        const reqAttrs = _getRequestAttrs(request, m.cat);
-        const actual   = reqAttrs[m.attributeId] !== undefined ? String(reqAttrs[m.attributeId]) : '';
-        const expected = m.valueType === 'cv' ? (m.cvCode || '')
-                       : m.valueType === 'ii' ? (m.iiRoot || '*')
-                       : (m.value || '');
-
-        const matchOk = actual !== '' && await _matchFn(m.matchId, actual, expected);
-
-        // Merge into allChecks, keeping best (true) result per cat+attrId+expected
-        const key      = `${m.cat}|${m.attributeId}|${expected}`;
-        const existing = allChecks.find(c => `${c.cat}|${c.attrId}|${c.expected}` === key);
-        if (existing) { existing.match = existing.match || matchOk; }
-        else           allChecks.push({ cat: m.cat, attrId: m.attributeId, expected, actual, match: matchOk });
-
-        if (!matchOk) groupMatch = false;
-      }
-      if (groupMatch) anyGroupMatch = true;
-    }
-
-    return { match: anyGroupMatch, checks: allChecks };
-  }
-
-  async function _evaluateConditions(conditions, conditionOp, request) {
-    if (!conditions || conditions.length === 0) return { match: true, checks: [] };
-
-    const checks = [];
-    for (const c of conditions) {
-      const cat      = _condCatToKey(c.arg1Cat);
-      const reqAttrs = _getRequestAttrs(request, cat);
-      const actual   = reqAttrs[c.arg1AttrId] !== undefined ? String(reqAttrs[c.arg1AttrId]) : '';
-      const expected = c.arg2Value || '';
-      const matchOk  = actual !== '' && expected !== '' && await _matchFn(c.functionId, actual, expected);
-      checks.push({ attrId: c.arg1AttrId, expected, actual, match: matchOk, functionId: c.functionId });
-    }
-
-    const op      = conditionOp || 'AND';
-    const overall = op === 'OR' ? checks.some(c => c.match) : checks.every(c => c.match);
-    return { match: overall, checks };
-  }
-
-  // Wendet den XACML Combining Algorithm auf eine Liste von Regel-Entscheidungen an.
-  // Unterstützt: deny-overrides, permit-overrides, first-applicable, only-one-applicable.
-  // Fallback bei unbekannten Algorithmen: deny-overrides (sicherste Option).
-  function _applyAlgorithm(algUri, decisions) {
-    const alg = (algUri || '').split(':').pop();
-    if (decisions.length === 0) return 'NotApplicable';
-
-    switch (alg) {
-      case 'deny-overrides':
-        if (decisions.some(d => d === 'Deny'))   return 'Deny';
-        if (decisions.some(d => d === 'Permit')) return 'Permit';
-        return 'NotApplicable';
-
-      case 'permit-overrides':
-        if (decisions.some(d => d === 'Permit')) return 'Permit';
-        if (decisions.some(d => d === 'Deny'))   return 'Deny';
-        return 'NotApplicable';
-
-      case 'first-applicable':
-        for (const d of decisions) {
-          if (d === 'Permit' || d === 'Deny') return d;
-        }
-        return 'NotApplicable';
-
-      case 'only-one-applicable': {
-        const app = decisions.filter(d => d !== 'NotApplicable');
-        if (app.length === 1) return app[0];
-        if (app.length > 1)   return 'Indeterminate';
-        return 'NotApplicable';
-      }
-
-      default: // deny-overrides as fallback
-        if (decisions.some(d => d === 'Deny'))   return 'Deny';
-        if (decisions.some(d => d === 'Permit')) return 'Permit';
-        return 'NotApplicable';
-    }
-  }
-
-  // Evaluiert die komplette Policy gegen einen Request.
-  // Geht jede Regel durch: zuerst Target-Match prüfen, dann Conditions.
-  // Sammelt ruleTraces für das Trace-Highlighting im Node-Canvas.
-  // Gibt { decision, policyId, combiningAlg, ruleTraces } zurück.
-  async function _evaluatePolicy(policy, request) {
-    if (!policy) return { decision: 'Indeterminate', ruleTraces: [], error: 'No policy' };
-    if (!policy.rules || policy.rules.length === 0) {
-      return { decision: 'NotApplicable', ruleTraces: [], policyId: policy.id, combiningAlg: policy.combiningAlg };
-    }
-
-    const ruleTraces  = [];
-    const decisions   = [];
-    const algShort    = (policy.combiningAlg || '').split(':').pop();
-    let   firstApplied = false; // Für first-applicable: nach erster passenden Regel stoppen
-
-    for (const rule of policy.rules) {
-      const rt = {
-        ruleId:         rule.id,
-        ruleName:       rule.description || rule.id || I18n.t('sim.trace.unnamed'),
-        ruleEffect:     rule.effect,
-        decision:       'NotApplicable',
-        targetMatch:    false,
-        conditionMatch: null,
-        targetChecks:   [],
-        conditionChecks:[],
-        skipped:        false,
-      };
-
-      // first-applicable: skip remaining rules once one applied
-      if (algShort === 'first-applicable' && firstApplied) {
-        rt.skipped = true;
-        ruleTraces.push(rt);
-        decisions.push('NotApplicable');
-        continue;
-      }
-
-      const { match: targetMatch, checks: targetChecks } = await _evaluateTarget(rule.target, request);
-      rt.targetMatch  = targetMatch;
-      rt.targetChecks = targetChecks;
-
-      if (!targetMatch) {
-        decisions.push('NotApplicable');
-        ruleTraces.push(rt);
-        continue;
-      }
-
-      const { match: condMatch, checks: condChecks } = await _evaluateConditions(rule.conditions, rule.conditionOp, request);
-      rt.conditionMatch  = condMatch;
-      rt.conditionChecks = condChecks;
-
-      if (!condMatch) {
-        decisions.push('NotApplicable');
-      } else {
-        rt.decision = rule.effect; // 'Permit' | 'Deny'
-        decisions.push(rule.effect);
-        if (algShort === 'first-applicable') firstApplied = true;
-      }
-
-      ruleTraces.push(rt);
-    }
-
-    return {
-      decision:    _applyAlgorithm(policy.combiningAlg, decisions),
-      policyId:    policy.id,
-      combiningAlg: policy.combiningAlg,
-      ruleTraces,
-    };
-  }
-
   // ── Request builders ──────────────────────────────────────────────────
 
   // Erstellt das Request-Objekt aus dem Formular-State.
   // Kombiniert Standard-Felder (Rolle, SubjectId, Aktion, Ressource),
   // Zusatz-Attribute und automatisch erkannte Condition-Attribute.
   function _buildRequestFromForm(formState = _formState) {
-    const req = _emptyRequest();
-    if (formState.role)      req.subject[formState.roleAttrId      || 'urn:oasis:names:tc:xacml:2.0:subject:role']              = formState.role;
-    if (formState.subjectId) req.subject[formState.subjectIdAttrId || 'urn:oasis:names:tc:xacml:1.0:subject:subject-id']        = formState.subjectId;
-    if (formState.action)    req.action[formState.actionAttrId     || 'urn:oasis:names:tc:xacml:1.0:action:action-id']          = formState.action;
-    if (formState.resource)  req.resource[formState.resourceAttrId || 'urn:oasis:names:tc:xacml:1.0:resource:resource-id']      = formState.resource;
-    for (const attr of (formState.extraAttrs || [])) {
-      if (!attr.attrId || !attr.value) continue;
-      const cat = attr.cat || 'subject';
-      if (REQUEST_CATEGORIES.includes(cat)) req[cat][attr.attrId] = attr.value;
-    }
-    for (const attr of (formState.conditionAttrs || [])) {
-      if (!attr.attrId || attr.value === '') continue;
-      const cat = attr.cat || 'subject';
-      if (REQUEST_CATEGORIES.includes(cat)) req[cat][attr.attrId] = attr.value;
+    const req = emptyRequest();
+    const main = [
+      ['subject',  formState.roleAttrId      || 'urn:oasis:names:tc:xacml:2.0:subject:role',         formState.role],
+      ['subject',  formState.subjectIdAttrId || 'urn:oasis:names:tc:xacml:1.0:subject:subject-id',   formState.subjectId],
+      ['action',   formState.actionAttrId    || 'urn:oasis:names:tc:xacml:1.0:action:action-id',     formState.action],
+      ['resource', formState.resourceAttrId  || 'urn:oasis:names:tc:xacml:1.0:resource:resource-id', formState.resource],
+      ...(formState.extraAttrs || []).map(a => [a.cat || 'subject', a.attrId, a.value]),
+    ];
+    for (const [cat, attrId, value] of main) if (value) addAttribute(req, cat, attrId, value);
+    // Ein Wert für eine Bedingung ersetzt die Angabe aus den Standardfeldern
+    for (const { cat, attrId, value } of (formState.conditionAttrs || [])) {
+      if (attrId && value && REQUEST_CATEGORIES.includes(cat)) req[cat][attrId] = [value];
     }
     return req;
   }
 
   // Parst einen XACML Request XML-String in das interne Request-Objekt.
   // Unterstützt XACML 3.0 (<Attributes Category="...">) und
-  // XACML 2.0 Fallback (<Subject/Resource/Action> mit direkten <Attribute>-Kindern).
+  // XACML 2.0 (<Subject/Resource/Action/Environment> mit direkten <Attribute>-Kindern).
+  // Attribute können mehrere Werte haben. Unbekannte Kategorien werden nicht übernommen.
   function _parseXmlRequest(xmlStr) {
-    const req = _emptyRequest();
+    const req = emptyRequest();
     if (!xmlStr || !xmlStr.trim()) return { ...req, error: 'Empty input' };
     try {
       const doc        = new DOMParser().parseFromString(xmlStr, 'application/xml');
       const parseError = doc.querySelector('parsererror');
       if (parseError) throw new Error(parseError.textContent.split('\n')[0].trim());
 
-      // XACML 3.0: <Attributes Category="..."><Attribute ...><AttributeValue>
-      doc.querySelectorAll('Attributes').forEach(attrs => {
-        const catKey = _condCatToKey(attrs.getAttribute('Category') || '');
-        attrs.querySelectorAll('Attribute').forEach(attr => {
-          const id  = attr.getAttribute('AttributeId') || '';
-          const val = attr.querySelector('AttributeValue');
-          if (id && val) req[catKey][id] = val.textContent.trim();
-        });
-      });
-
-      // XACML 2.0 fallback: <Subject/Resource/Action> with direct <Attribute> children
-      doc.querySelectorAll('Subject > Attribute').forEach(attr => {
-        const id = attr.getAttribute('AttributeId') || '';
-        const val = attr.querySelector('AttributeValue');
-        if (id && val) req.subject[id] = val.textContent.trim();
-      });
-      doc.querySelectorAll('Resource > Attribute').forEach(attr => {
-        const id = attr.getAttribute('AttributeId') || '';
-        const val = attr.querySelector('AttributeValue');
-        if (id && val) req.resource[id] = val.textContent.trim();
-      });
-      doc.querySelectorAll('Action > Attribute').forEach(attr => {
-        const id = attr.getAttribute('AttributeId') || '';
-        const val = attr.querySelector('AttributeValue');
-        if (id && val) req.action[id] = val.textContent.trim();
-      });
+      const valueText = el => {
+        const cv = el.querySelector('CodedValue'), ii = el.querySelector('InstanceIdentifier');
+        if (cv) return [cv.getAttribute('code'), cv.getAttribute('codeSystem')].filter(Boolean).join('@');
+        if (ii) return [ii.getAttribute('root'), ii.getAttribute('extension')].filter(Boolean).join('^');
+        return el.textContent.trim();
+      };
+      const CATEGORY_20 = { Subject: 'subject', Resource: 'resource', Action: 'action', Environment: 'environment' };
+      for (const attr of doc.getElementsByTagNameNS('*', 'Attribute')) {
+        const parent = attr.parentElement;
+        let cat = '';
+        if (parent?.localName === 'Attributes') {
+          cat = _condCatToKey(parent.getAttribute('Category') || '');
+        } else if (parent && Object.hasOwn(CATEGORY_20, parent.localName)) {
+          cat = parent.hasAttribute('SubjectCategory')
+            ? _condCatToKey(parent.getAttribute('SubjectCategory')) : CATEGORY_20[parent.localName];
+        }
+        for (const el of attr.getElementsByTagNameNS('*', 'AttributeValue')) {
+          addAttribute(req, cat, attr.getAttribute('AttributeId') || '', valueText(el));
+        }
+      }
     } catch (e) {
       return { ...req, error: e.message };
     }
@@ -528,7 +312,7 @@ const PolicySimulator = (() => {
       } else if (test.mode === 'xml' && test.xmlInput) {
         request = _parseXmlRequest(test.xmlInput);
       } else continue;
-      const r         = await _evaluatePolicy(policy, request);
+      const r         = await evaluatePolicy(policy, request, RegexRunner.test);
       test.lastRun    = { decision: r.decision, passed: r.decision === test.expectedDecision, ts: new Date().toISOString() };
       changed         = true;
     }
@@ -565,7 +349,7 @@ const PolicySimulator = (() => {
     }
 
     const run    = ++_simRun;
-    const result = await _evaluatePolicy(policy, request);
+    const result = await evaluatePolicy(policy, request, RegexRunner.test);
     if (run !== _simRun) return; // Inzwischen wurde eine neuere Simulation gestartet
     _result = result;
     _addToHistory(request, _result);
@@ -683,21 +467,21 @@ const PolicySimulator = (() => {
     // Collect unique condition attributes from all rules
     const seen = new Map(); // "cat::attrId" → { cat, attrId, functionId, arg2Value }
     for (const rule of (policy.rules || [])) {
-      for (const c of (rule.conditions || [])) {
+      for (const c of activeConditions(rule)) {
         if (!c.arg1AttrId) continue;
         const cat = _condCatToKey(c.arg1Cat);
         const key = `${cat}::${c.arg1AttrId}`;
         if (!seen.has(key)) {
-          seen.set(key, { cat, attrId: c.arg1AttrId, functionId: c.functionId, arg2Value: c.arg2Value });
+          seen.set(key, { cat, attrId: c.arg1AttrId, functionId: conditionFunction(c), arg2Value: c.arg2Value });
         }
       }
     }
     if (seen.size === 0) return '';
 
     const rows = [...seen.values()].map(c => {
-      const existing = (_formState.conditionAttrs || []).find(x => x.cat === c.cat && x.attrId === c.arg1AttrId || x.attrId === c.attrId);
+      const existing = (_formState.conditionAttrs || []).find(x => x.cat === c.cat && x.attrId === c.attrId);
       const val      = existing?.value ?? '';
-      const fnLabel  = (c.functionId || '').split(':').pop();
+      const fnLabel  = shortName(c.functionId);
       return `
         <div class="sim-cond-row">
           <label class="sim-cond-label">${esc(_formatAttrId(c.attrId))}</label>
@@ -852,11 +636,12 @@ const PolicySimulator = (() => {
   }
 
   function _renderResultHtml(result) {
-    const { decision, combiningAlg, ruleTraces } = result;
+    const { decision, combiningAlg, policyTarget, ruleTraces, notices } = result;
     const decisionKey = `sim.decision.${decision.toLowerCase()}`;
     const cls         = decision === 'Permit' ? 'permit' : decision === 'Deny' ? 'deny' : decision === 'NotApplicable' ? 'na' : 'indet';
     const icon        = cls === 'permit' ? '&#x2705;' : cls === 'deny' ? '&#x274C;' : cls === 'na' ? '&#x26AA;' : '&#x26A0;&#xFE0F;';
-    const algShort    = (combiningAlg || '').split(':').pop();
+    const algShort    = shortName(combiningAlg);
+    const noticeHtml  = notices.map(n => `<li>${esc(I18n.t(n.key, n.params))}</li>`).join('');
     const traceRows   = (ruleTraces || []).map(_renderRuleTraceHtml).join('');
 
     return `
@@ -865,11 +650,17 @@ const PolicySimulator = (() => {
           <span class="sim-result-icon">${icon}</span>
           <span class="sim-result-label">${esc(I18n.t(decisionKey))}</span>
         </div>
+        ${noticeHtml ? `<div class="policy-notice">${esc(I18n.t('sim.notice.title'))}<ul>${noticeHtml}</ul></div>` : ''}
         <div class="sim-trace">
           <div class="sim-trace-header">
             <span class="sim-trace-title">${esc(I18n.t('sim.trace.title'))}</span>
             <span class="sim-trace-alg">${esc(I18n.t('sim.trace.alg'))}: <code class="sim-alg-code">${esc(algShort)}</code></span>
           </div>
+          ${policyTarget.checks.length ? `
+          <div class="sim-check-section">
+            <div class="sim-check-section-hdr">${esc(I18n.t('sim.trace.policyTarget'))}: ${_matchLabelHtml(policyTarget.match, 'target')}</div>
+            ${_targetChecksHtml(policyTarget.checks)}
+          </div>` : ''}
           <div class="sim-trace-rules">
             ${traceRows || `<div class="sim-trace-empty">${esc(I18n.t('sim.trace.norules'))}</div>`}
           </div>
@@ -877,17 +668,51 @@ const PolicySimulator = (() => {
       </div>`;
   }
 
+  // kind: 'target' | 'cond'
+  function _matchLabelHtml(match, kind) {
+    if (match === null) return `<span class="sim-match-no">${esc(I18n.t('sim.trace.undetermined'))}</span>`;
+    return match
+      ? `<span class="sim-match-yes">${esc(I18n.t(`sim.trace.${kind}Match`))}</span>`
+      : `<span class="sim-match-no">${esc(I18n.t(`sim.trace.${kind}Miss`))}</span>`;
+  }
+
+  function _checkHtml(match, content) {
+    const icon = match === null ? '&#x26A0;&#xFE0F;' : match ? '&#x2705;' : '&#x274C;';
+    return `<div class="sim-check sim-check--${match ? 'match' : 'miss'}">${icon} ${content}</div>`;
+  }
+
+  function _actualHtml(actual) {
+    return actual
+      ? `&#8596; <code class="sim-check-actual">${esc(actual)}</code>`
+      : `<span class="sim-check-missing">(${esc(I18n.t('sim.check.noValue'))})</span>`;
+  }
+
+  function _targetChecksHtml(checks) {
+    const grouped = new Set(checks.map(c => c.group)).size > 1;
+    let   last    = null;
+    return checks.map(c => {
+      const hdr = grouped && c.group !== last
+        ? `<div class="sim-check-section-hdr">${esc(I18n.t('creator.target.group.num', { n: c.group + 1 }))}</div>` : '';
+      last = c.group;
+      return hdr + _checkHtml(c.match,
+        `<span class="sim-check-label">${esc(_formatAttrId(c.attrId))}</span>:
+         <code class="sim-check-val">${esc(c.expected)}</code> ${_actualHtml(c.actual)}`);
+    }).join('');
+  }
+
   function _renderRuleTraceHtml(rt) {
+    const ruleName = rt.ruleName || I18n.t('sim.trace.unnamed');
     const decisionCls  = rt.decision === 'Permit' ? 'permit' : rt.decision === 'Deny' ? 'deny' : 'na';
     const effectIcon   = rt.ruleEffect === 'Permit' ? '&#x2705;' : '&#x274C;';
-    const decisionIcon = rt.decision === 'Permit' ? '&#x2705;' : rt.decision === 'Deny' ? '&#x274C;' : '&#x26AA;';
+    const decisionIcon = rt.decision === 'Permit' ? '&#x2705;' : rt.decision === 'Deny' ? '&#x274C;'
+                       : rt.decision === 'Indeterminate' ? '&#x26A0;&#xFE0F;' : '&#x26AA;';
 
     if (rt.skipped) {
       return `
         <div class="sim-rule-trace sim-rule-trace--skip">
           <div class="sim-rule-hdr">
             <span class="sim-rule-skip-icon">&#x23ED;</span>
-            <span class="sim-rule-name">${esc(rt.ruleName)}</span>
+            <span class="sim-rule-name">${esc(ruleName)}</span>
             <span class="sim-rule-id">${rt.ruleId ? '#'+esc(rt.ruleId) : ''}</span>
             <span class="sim-rule-decision sim-rule-decision--skip">${esc(I18n.t('sim.trace.skipped'))}</span>
           </div>
@@ -896,39 +721,14 @@ const PolicySimulator = (() => {
 
     const targetLabel = rt.targetChecks.length === 0 && rt.targetMatch
       ? `<span class="sim-match-all">${esc(I18n.t('sim.trace.targetAll'))}</span>`
-      : rt.targetMatch
-        ? `<span class="sim-match-yes">${esc(I18n.t('sim.trace.targetMatch'))}</span>`
-        : `<span class="sim-match-no">${esc(I18n.t('sim.trace.targetMiss'))}</span>`;
-
-    const targetChecksHtml = (rt.targetChecks || []).map(c => {
-      const icon  = c.match ? '&#x2705;' : '&#x274C;';
-      const label = _formatAttrId(c.attrId);
-      return `
-        <div class="sim-check sim-check--${c.match ? 'match' : 'miss'}">
-          ${icon} <span class="sim-check-label">${esc(label)}</span>:
-          <code class="sim-check-val">${esc(c.expected)}</code>
-          ${c.actual ? `&#8596; <code class="sim-check-actual">${esc(c.actual)}</code>` : `<span class="sim-check-missing">(${esc(I18n.t('sim.check.noValue'))})</span>`}
-        </div>`;
-    }).join('');
-
-    const condLabel = rt.conditionMatch === true
-      ? `<span class="sim-match-yes">${esc(I18n.t('sim.trace.condMatch'))}</span>`
-      : rt.conditionMatch === false
-        ? `<span class="sim-match-no">${esc(I18n.t('sim.trace.condMiss'))}</span>`
-        : '';
-
-    const condChecksHtml = (rt.conditionChecks || []).map(c => {
-      const icon  = c.match ? '&#x2705;' : '&#x274C;';
-      const label = _formatAttrId(c.attrId);
-      const fn    = (c.functionId || '').split(':').pop();
-      return `
-        <div class="sim-check sim-check--${c.match ? 'match' : 'miss'}">
-          ${icon} <span class="sim-check-label">${esc(label)}</span>
-          <code class="sim-check-fn">${esc(fn)}</code>
-          <code class="sim-check-val">${esc(c.expected)}</code>
-          ${c.actual ? `&#8596; <code class="sim-check-actual">${esc(c.actual)}</code>` : `<span class="sim-check-missing">(${esc(I18n.t('sim.check.noValue'))})</span>`}
-        </div>`;
-    }).join('');
+      : _matchLabelHtml(rt.targetMatch, 'target');
+    const targetChecksHtml = _targetChecksHtml(rt.targetChecks);
+    const condLabel        = _matchLabelHtml(rt.conditionMatch, 'cond');
+    const condChecksHtml   = rt.conditionChecks.map(c => _checkHtml(c.match, c.expression
+      ? `<code class="sim-check-fn">${esc(c.expression)}</code>`
+      : `<span class="sim-check-label">${esc(_formatAttrId(c.attrId))}</span>
+         <code class="sim-check-fn">${esc(shortName(c.functionId))}</code>
+         <code class="sim-check-val">${esc(c.expected)}</code> ${_actualHtml(c.actual)}`)).join('');
 
     const hasConditions = rt.conditionChecks && rt.conditionChecks.length > 0;
 
@@ -936,7 +736,7 @@ const PolicySimulator = (() => {
       <div class="sim-rule-trace sim-rule-trace--${esc(decisionCls)}">
         <div class="sim-rule-hdr">
           <span class="sim-rule-effect-icon">${effectIcon}</span>
-          <span class="sim-rule-name">${esc(rt.ruleName)}</span>
+          <span class="sim-rule-name">${esc(ruleName)}</span>
           ${rt.ruleId ? `<span class="sim-rule-id">#${esc(rt.ruleId)}</span>` : ''}
           <span class="sim-rule-decision sim-rule-decision--${esc(decisionCls)}">${decisionIcon} ${esc(I18n.t(`sim.decision.${rt.decision.toLowerCase()}`))}</span>
         </div>

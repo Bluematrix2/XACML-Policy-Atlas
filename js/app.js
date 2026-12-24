@@ -4,7 +4,7 @@
 //  APP — main entry point
 // ================================================================
 
-import { XACMLParser, esc } from './parser.js';
+import { XACMLParser, collectRules, esc } from './parser.js';
 import { CSVParser, LabelMapper, EnforcementMapper } from './mappers.js';
 import { TreeRenderer } from './renderer.js';
 import { UIState } from './ui.js';
@@ -12,6 +12,7 @@ import { XACMLGuide } from './guide.js';
 import { KnowledgeBase } from './kb.js';
 import { PolicyCreator } from './creator.js';
 import { I18n } from './i18n.js';
+import { beautifyXml } from './beautify.js';
 import {
   MAX_XML_SIZE, MAX_CSV_SIZE, ALLOWED_XML_EXT, ALLOWED_CSV_EXT, checkFile,
 } from './files.js';
@@ -500,21 +501,17 @@ const App = (() => {
       const [rXml, rCsv] = await Promise.all([fetch(EXAMPLE_FILE), fetch(EXAMPLE_CSV)]);
       if (!rXml.ok) throw new Error(`HTTP ${rXml.status}`);
       const text   = await rXml.text();
-      const policy = XACMLParser.parse(text, EXAMPLE_NAME);
-      policy.rawXml = text;
-      invalidateValidationCache(EXAMPLE_NAME);
-      getOrComputeValidation(EXAMPLE_NAME, text);
+      const idx    = _addDocument(text, _nameForNew(EXAMPLE_NAME));
       if (rCsv.ok) {
         const csvText = await rCsv.text();
         loadMappingIntoApp(EXAMPLE_CSV_NAME, csvText);
       }
       // Load into Visualizer (background — no tab switch)
-      const idx = UIState.addOrReplace(policy);
       refreshSidebar();
       activatePolicy(idx);
       // Load into Creator (both form + visual editor) — use the parsed policy
       // so the creator shows the exact same data as the visualizer.
-      PolicyCreator.loadFromPolicy(policy);
+      PolicyCreator.loadFromPolicy(UIState.getAll()[idx]);
       _showToast(I18n.t('toast.example'));
     } catch (e) {
       alert(I18n.t('toast.example.err', { msg: e.message }));
@@ -535,33 +532,36 @@ const App = (() => {
     input.value = '';
   }
 
-  async function loadXMLs(input) {
-    const all = Array.from(input.files).filter(f => f.name.toLowerCase().endsWith(ALLOWED_XML_EXT));
-    const oversized = all.filter(f => f.size > MAX_XML_SIZE);
-    const files = all.filter(f => f.size <= MAX_XML_SIZE);
-    if (oversized.length) {
-      alert(I18n.t('file.err.oversized', { mb: MAX_XML_SIZE / 1024 / 1024, files: oversized.map(f => f.name).join('\n') }));
-    }
-    if (!files.length) { input.value = ''; return; }
+  // ── Dokumente registrieren ──
+  // Der Dateiname ist der Schlüssel für die Policy und ihre ungespeicherten Änderungen.
 
-    let firstIdx = -1;
-    const errors = [];
+  function _hasUnsavedEdits(name) {
+    return _dirtyEdits.has(name)
+        || (editor !== null && editorState.policyId === name && editorGetValue() !== editorState.originalXml);
+  }
 
-    for (const file of files) {
-      try {
-        const text   = await file.text();
-        const policy = XACMLParser.parse(text, file.name);
-        const idx    = UIState.addOrReplace(policy);
-        if (firstIdx < 0) firstIdx = idx;
-      } catch (e) {
-        errors.push(file.name + ': ' + e.message);
-      }
-    }
+  // Freier Name nach dem Muster „paste.xml", „paste-2.xml", …
+  function _uniqueName(name) {
+    const isUsed = n => _hasUnsavedEdits(n) || UIState.getAll().some(p => p.filename === n);
+    const [, base, ext] = /^(.*?)(\.[^.]*)?$/s.exec(name);
+    let result = name;
+    for (let n = 2; isUsed(result); n++) result = `${base}-${n}${ext || ''}`;
+    return result;
+  }
 
-    refreshSidebar();
-    if (firstIdx >= 0) activatePolicy(firstIdx);
-    if (errors.length > 0) alert(I18n.t('modal.err.load', { errors: errors.join('\n') }));
-    input.value = '';
+  // Name für ein neu geladenes Dokument. Es ersetzt ein gleichnamiges, außer dieses hat ungespeicherte Änderungen.
+  function _nameForNew(name) {
+    return _hasUnsavedEdits(name) ? _uniqueName(name) : name;
+  }
+
+  // Nimmt ein XML-Dokument auf und liefert seinen Index. Wirft bei ungültigem XML.
+  function _addDocument(text, name) {
+    const policy  = XACMLParser.parse(text, name);
+    policy.rawXml = text;
+    invalidateValidationCache(name);
+    getOrComputeValidation(name, text);
+    if (editorState.policyId === name) editorState.policyId = null; // Editor lädt den neuen Inhalt
+    return UIState.addOrReplace(policy);
   }
 
   function activatePolicy(idx) {
@@ -776,7 +776,7 @@ const App = (() => {
 
     list.innerHTML = policies.map((p, i) => {
       const isActive    = p === active;
-      const allRules    = p.policies ? p.policies.flatMap(r => r.rules) : p.rules;
+      const allRules    = collectRules(p);
       const permitCount = allRules.filter(r => r.effect !== 'Deny').length;
       const denyCount   = allRules.filter(r => r.effect === 'Deny').length;
       const total       = allRules.length;
@@ -825,8 +825,7 @@ const App = (() => {
     const policies = UIState.getAll();
     const policy   = policies[idx];
     if (!policy) return;
-    PolicyCreator.loadFromPolicy(policy);
-    switchTab('creator');
+    if (PolicyCreator.loadFromPolicy(policy)) switchTab('creator');
   }
 
   function handlePolicyDelete(idx) {
@@ -904,11 +903,7 @@ const App = (() => {
 
   function loadCreatorXml(xmlString, filename) {
     try {
-      const policy   = XACMLParser.parse(xmlString, filename);
-      policy.rawXml  = xmlString;
-      invalidateValidationCache(filename);
-      getOrComputeValidation(filename, xmlString);
-      const idx = UIState.addOrReplace(policy);
+      const idx = _addDocument(xmlString, _nameForNew(filename));
       switchTab('viz').then(() => {
         refreshSidebar();
         activatePolicy(idx);
@@ -921,7 +916,7 @@ const App = (() => {
 
   function loadCreatorXmlIntoEditor(xmlString, filename) {
     switchTab('viz').then(() => {
-      loadPolicyIntoEditor(filename, xmlString);
+      loadPolicyIntoEditor(_nameForNew(filename), xmlString);
     });
   }
 
@@ -1141,11 +1136,7 @@ const App = (() => {
         const text       = await file.text();
         const validation = parseAndValidateXml(text, file.name);
         if (!validation.success) { errors.push(`${file.name}: ${validation.error}`); continue; }
-        const policy = XACMLParser.parse(text, file.name);
-        policy.rawXml = text;
-        invalidateValidationCache(policy.filename);
-        getOrComputeValidation(policy.filename, text);
-        const idx    = UIState.addOrReplace(policy);
+        const idx = _addDocument(text, _nameForNew(file.name));
         if (firstIdx < 0) firstIdx = idx;
         loadedCount++;
       } catch (e) {
@@ -1185,7 +1176,8 @@ const App = (() => {
       return;
     }
 
-    const validation = parseAndValidateXml(text, 'paste.xml');
+    const name       = _uniqueName('paste.xml');
+    const validation = parseAndValidateXml(text, name);
     if (!validation.success) {
       errEl.textContent = validation.error;
       errEl.style.display = 'block';
@@ -1193,16 +1185,12 @@ const App = (() => {
     }
 
     try {
-      const policy = XACMLParser.parse(text, 'paste.xml');
-      policy.rawXml = text;
-      invalidateValidationCache(policy.filename);
-      getOrComputeValidation(policy.filename, text);
-      const idx    = UIState.addOrReplace(policy);
+      const idx = _addDocument(text, name);
       _closeModalInternal();
       textarea.value = '';
       refreshSidebar();
       activatePolicy(idx);
-      _showToast(I18n.t('modal.success.single', { name: policy.filename || 'Policy' }));
+      _showToast(I18n.t('modal.success.single', { name }));
     } catch (e) {
       errEl.textContent = e.message;
       errEl.style.display = 'block';
@@ -1439,30 +1427,6 @@ const App = (() => {
     const bar = document.getElementById('editor-error-bar');
     if (el)  { el.textContent = ''; }
     if (bar) { bar.style.display = 'none'; }
-  }
-
-  function beautifyXml(xmlString) {
-    const parser = new DOMParser();
-    const doc    = parser.parseFromString(xmlString, 'application/xml');
-    if (doc.querySelector('parsererror')) return null;
-    return formatNode(doc.documentElement, 0);
-  }
-
-  function formatNode(node, depth) {
-    const pad = '  '.repeat(depth);
-    if (node.nodeType === Node.TEXT_NODE) {
-      const t = node.textContent.trim();
-      return t ? pad + t : '';
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) return '';
-    const tag      = node.tagName;
-    const attrs    = Array.from(node.attributes).map(a => ` ${a.name}="${a.value}"`).join('');
-    const children = Array.from(node.childNodes)
-      .map(c => formatNode(c, depth + 1)).filter(s => s.trim());
-    if (!children.length) return `${pad}<${tag}${attrs}/>`;
-    if (children.length === 1 && !children[0].includes('\n'))
-      return `${pad}<${tag}${attrs}>${children[0].trim()}</${tag}>`;
-    return `${pad}<${tag}${attrs}>\n${children.join('\n')}\n${pad}</${tag}>`;
   }
 
   function handleBeautify() {
