@@ -115,7 +115,7 @@ const KnowledgeBase = (() => {
 
     const backToTop = `<button class="guide-back-top" id="kb-back-top"
         title="${I18n.t('kb.backTop.title')}" aria-label="${I18n.t('kb.backTop.aria')}"
-        onclick="window.scrollTo({top:0,behavior:'smooth'})">&#x2191;</button>`;
+        data-app="scrollToTop">&#x2191;</button>`;
 
     const content = `<div class="guide-content" id="kb-content">${accItems}${backToTop}</div>`;
     container.innerHTML = `<div class="guide-body">${toc}${content}</div>`;

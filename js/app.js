@@ -588,12 +588,12 @@ const App = (() => {
     const searchBar = `<div class="search-bar">`
       + `<div class="search-input-wrap">`
       + `<input class="search-input" id="s-input" type="text" value="${sv}"`
-      + ` placeholder="${esc(I18n.t('search.placeholder'))}" oninput="App.applySearch(this.value)">`
-      + `<button class="search-clear-btn" id="s-clear" onclick="App.clearSearch()" title="${esc(I18n.t('search.clear.title'))}" aria-label="${esc(I18n.t('search.clear.aria'))}" style="display:${sv?'flex':'none'}">&#x2715;</button>`
+      + ` placeholder="${esc(I18n.t('search.placeholder'))}" data-app-input="applySearch">`
+      + `<button class="search-clear-btn" id="s-clear" data-app="clearSearch" title="${esc(I18n.t('search.clear.title'))}" aria-label="${esc(I18n.t('search.clear.aria'))}" style="display:${sv?'flex':'none'}">&#x2715;</button>`
       + `</div>`
-      + `<button class="filter-btn${_currentFilter==='all'?' active':''}" id="f-all" onclick="App.setFilter('all')">${esc(I18n.t('filter.all'))}</button>`
-      + `<button class="filter-btn${_currentFilter==='permit'?' active':''}" id="f-permit" onclick="App.setFilter('permit')">${esc(I18n.t('filter.permit'))}</button>`
-      + `<button class="filter-btn${_currentFilter==='deny'?' active':''}" id="f-deny" onclick="App.setFilter('deny')">${esc(I18n.t('filter.deny'))}</button>`
+      + `<button class="filter-btn${_currentFilter==='all'?' active':''}" id="f-all" data-app="setFilter" data-arg="all">${esc(I18n.t('filter.all'))}</button>`
+      + `<button class="filter-btn${_currentFilter==='permit'?' active':''}" id="f-permit" data-app="setFilter" data-arg="permit">${esc(I18n.t('filter.permit'))}</button>`
+      + `<button class="filter-btn${_currentFilter==='deny'?' active':''}" id="f-deny" data-app="setFilter" data-arg="deny">${esc(I18n.t('filter.deny'))}</button>`
       + `</div>`;
 
     document.getElementById('content').innerHTML = searchBar + TreeRenderer.render(policy);
@@ -638,10 +638,10 @@ const App = (() => {
       + `<div class="summary-row">`
       + `<span class="summary-label">${esc(I18n.t('val.label'))}</span>`
       + `<button class="val-badge${hasError ? ' val-badge--error' : ''}" id="val-badge-btn"`
-      + ` onclick="App.toggleValidationPanel()" aria-expanded="false">`
+      + ` data-app="toggleValidationPanel" aria-expanded="false">`
       + badgeLabel + ` <span class="val-badge-chevron">\u25be</span>`
       + `</button>`
-      + `<button class="val-info-btn" onclick="App.openKbSection('kb-validation')" title="${esc(I18n.t('val.info.title'))}" aria-label="${esc(I18n.t('val.info.aria'))}">&#x2139;</button>`
+      + `<button class="val-info-btn" data-app="openKbSection" data-arg="kb-validation" title="${esc(I18n.t('val.info.title'))}" aria-label="${esc(I18n.t('val.info.aria'))}">&#x2139;</button>`
       + `</div>`
       + `<div class="val-badge-panel" id="val-detail-panel" style="display:none">`
       + checks + warnings + fixBtn
@@ -790,14 +790,14 @@ const App = (() => {
              + `<div class="sb-name" title="${esc(p.filename)}">${esc(shortName)}</div>`
              + `<div class="sb-confirm">`
              + `<span class="sb-confirm-text">${esc(I18n.t('confirm.delete.text'))}</span>`
-             + `<button class="sb-confirm-yes" onclick="event.stopPropagation();App.confirmPolicyDelete(${i})">${esc(I18n.t('confirm.delete.yes'))}</button>`
-             + `<button class="sb-confirm-no" onclick="event.stopPropagation();App.cancelPolicyDelete(${i})">${esc(I18n.t('confirm.delete.no'))}</button>`
+             + `<button class="sb-confirm-yes" data-app="confirmPolicyDelete" data-arg="${i}">${esc(I18n.t('confirm.delete.yes'))}</button>`
+             + `<button class="sb-confirm-no" data-app="cancelPolicyDelete" data-arg="${i}">${esc(I18n.t('confirm.delete.no'))}</button>`
              + `</div></div></div>`;
       }
 
       const hasDirty = _dirtyEdits.has(p.filename);
 
-      return `<div class="sb-item${isActive ? ' active' : ''}" onclick="App.activatePolicy(${i})" title="${esc(p.filename)}">`
+      return `<div class="sb-item${isActive ? ' active' : ''}" data-app="activatePolicy" data-arg="${i}" title="${esc(p.filename)}">`
            + `<div class="sb-item-main">`
            + `<div class="sb-name-row">`
            + `<div class="sb-name">${esc(shortName)}</div>`
@@ -806,8 +806,8 @@ const App = (() => {
            + `<div class="sb-meta">${total} ${total !== 1 ? esc(I18n.t('sidebar.rules.many')) : esc(I18n.t('sidebar.rules.one'))} &middot; ${permitCount}P&thinsp;/&thinsp;${denyCount}D</div>`
            + `<div class="sb-bar" style="background:linear-gradient(to right,#4CAF50 ${pPct}%,#F44336 ${pPct}%)"></div></div>`
            + `<div class="policy-actions">`
-           + `<button class="sb-action-btn" onclick="event.stopPropagation();App.handlePolicyEditInCreator(${i})" title="${esc(I18n.t('sidebar.editCreatorBtn.title'))}" aria-label="${esc(I18n.t('sidebar.editCreatorBtn.aria'))}">&#x1F4DD;</button>`
-           + `<button class="sb-action-btn sb-action-delete" onclick="event.stopPropagation();App.handlePolicyDelete(${i})" title="${esc(I18n.t('sidebar.deleteBtn.title'))}" aria-label="${esc(I18n.t('sidebar.deleteBtn.aria'))}">&#x1F5D1;</button>`
+           + `<button class="sb-action-btn" data-app="handlePolicyEditInCreator" data-arg="${i}" title="${esc(I18n.t('sidebar.editCreatorBtn.title'))}" aria-label="${esc(I18n.t('sidebar.editCreatorBtn.aria'))}">&#x1F4DD;</button>`
+           + `<button class="sb-action-btn sb-action-delete" data-app="handlePolicyDelete" data-arg="${i}" title="${esc(I18n.t('sidebar.deleteBtn.title'))}" aria-label="${esc(I18n.t('sidebar.deleteBtn.aria'))}">&#x1F5D1;</button>`
            + `</div></div>`;
     }).join('');
   }
@@ -1048,7 +1048,7 @@ const App = (() => {
       `<div class="empty-state">`
       + `<div class="icon">&#x1F4C2;</div>`
       + `<p>${esc(I18n.t('empty.text'))}</p>`
-      + `<button class="import-trigger-btn" onclick="App.openImportModal()">${esc(I18n.t('empty.import'))}</button>`
+      + `<button class="import-trigger-btn" data-app="openImportModal">${esc(I18n.t('empty.import'))}</button>`
       + `</div>`;
   }
 
@@ -1657,20 +1657,74 @@ const App = (() => {
   };
 })();
 
-// ── Expose to window for inline event handlers in HTML ──
+// ── Expose to window for init.js and creator.js ──
 window.App = App;
 window.TreeRenderer = TreeRenderer;
 
-// ── Buttons, deren Argument aus einer Policy stammt ──
-// Der Wert steht als Text in data-arg und wird nie als Code ausgewertet.
-const DATA_ACTIONS = {
-  openEnfPanel:      arg => App.openEnfPanel(arg),
-  fixPolicyInEditor: arg => App.fixPolicyInEditor(arg),
+// ── Bedienelemente ──
+// Die Content-Security-Policy verbietet Inline-Handler. Elemente nennen ihre Aktion in data-app
+// (Klick), data-app-change oder data-app-input. data-arg ist ein Text, der nie als Code ausgewertet wird.
+// Bei verschachtelten Elementen gilt nur das innerste.
+const CLICK_ACTIONS = {
+  // Funktionen von App ohne oder mit einem Text-Argument
+  ...Object.fromEntries([
+    'loadExample', 'triggerCSV', 'triggerEnforcement', 'setLang', 'toggleTheme', 'switchTab', 'clearPolicies',
+    'openImportModal', 'closeImportModal', 'switchImportTab', 'importFromPaste', 'switchContentTab',
+    'handleEditorUpdate', 'handleBeautify', 'handleDownload', 'handleReset', 'confirmReset', 'cancelReset',
+    'openKbSection', 'openEnfPanel', 'closeEnfPanel', 'fixPolicyInEditor', 'toggleValidationPanel',
+    'clearSearch', 'setFilter',
+  ].map(name => [name, arg => App[name](arg)])),
+  // Funktionen von App mit dem Index einer Policy
+  ...Object.fromEntries([
+    'activatePolicy', 'handlePolicyEditInCreator', 'handlePolicyDelete', 'confirmPolicyDelete', 'cancelPolicyDelete',
+  ].map(name => [name, arg => App[name](Number(arg))])),
+  toggleRule:         (arg, el) => TreeRenderer.toggleRule(arg, el),
+  toggleAccordion:    (arg, el) => TreeRenderer.toggleAccordion(arg, el),
+  showMoreChips:      (arg, el) => TreeRenderer.showMoreChips(arg, el),
+  expandAll:          () => TreeRenderer.expandAll(),
+  collapseAll:        () => TreeRenderer.collapseAll(),
+  scrollToTop:        () => window.scrollTo({ top: 0, behavior: 'smooth' }),
+  chooseImportFile:   () => document.getElementById('import-file-input').click(),
+  closeImportOverlay: (arg, el, e) => { if (e.target === el) App.closeImportModal(); },
 };
+const CHANGE_ACTIONS = {
+  loadCSV:         el => App.loadCSV(el),
+  loadEnforcement: el => App.loadEnforcement(el),
+  importFromFiles: el => App.importFromFiles(el),
+};
+const INPUT_ACTIONS = { applySearch: el => App.applySearch(el.value) };
+
+function runClickAction(el, e) {
+  if (Object.hasOwn(CLICK_ACTIONS, el.dataset.app)) CLICK_ACTIONS[el.dataset.app](el.dataset.arg, el, e);
+}
+
 document.addEventListener('click', e => {
+  // Klick auf ein Dateifeld, meist per Skript ausgelöst: nur den Dateidialog öffnen
+  if (e.target.type === 'file') return;
   const el = e.target.closest('[data-app]');
-  if (el && Object.hasOwn(DATA_ACTIONS, el.dataset.app)) DATA_ACTIONS[el.dataset.app](el.dataset.arg);
+  if (!el) return;
+  if (el.tagName === 'A') e.preventDefault();
+  runClickAction(el, e);
 });
+document.addEventListener('keydown', e => {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[role="button"][data-app]')) {
+    e.preventDefault();
+    runClickAction(e.target, e);
+  }
+});
+document.addEventListener('change', e => {
+  const name = e.target.dataset.appChange;
+  if (Object.hasOwn(CHANGE_ACTIONS, name)) CHANGE_ACTIONS[name](e.target);
+});
+document.addEventListener('input', e => {
+  const name = e.target.dataset.appInput;
+  if (Object.hasOwn(INPUT_ACTIONS, name)) INPUT_ACTIONS[name](e.target);
+});
+
+const importDrop = document.getElementById('import-drop');
+importDrop.addEventListener('dragover',  App.importDragOver);
+importDrop.addEventListener('dragleave', App.importDragLeave);
+importDrop.addEventListener('drop',      App.importDrop);
 
 // ── Handle URL hash on initial load (e.g. shared guide/kb anchor links) ──
 (function handleInitialHash() {

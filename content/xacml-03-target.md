@@ -44,5 +44,5 @@ Ein leeres `<Target/>` bedeutet: **Diese Regel gilt für alle Anfragen.** Das is
 > **Zusammenfassung:** Das Target ist der Vorfilter einer Regel. Passt Subject, Resource und Action — wird die Regel ausgewertet. Passt eines nicht — Not Applicable, Regel übersprungen.
 
 <div class="guide-back-btn-wrap">
-  <button class="guide-back-btn" onclick="App.switchTab('viz')">← Zurück zur Visualisierung</button>
+  <button class="guide-back-btn" data-app="switchTab" data-arg="viz">← Zurück zur Visualisierung</button>
 </div>

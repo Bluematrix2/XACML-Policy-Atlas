@@ -73,5 +73,5 @@ Patient123 fragt Akte von Patient456 an:
 > **Zusammenfassung:** XACML wertet PolicySets → Policies → Rules von außen nach innen aus. Target-Checks filtern, Conditions verfeinern, Combining Algorithms entscheiden bei Konflikten. Das Ergebnis ist immer Permit, Deny, Not Applicable oder Indeterminate.
 
 <div class="guide-back-btn-wrap">
-  <button class="guide-back-btn" onclick="App.switchTab('viz')">← Zurück zur Visualisierung</button>
+  <button class="guide-back-btn" data-app="switchTab" data-arg="viz">← Zurück zur Visualisierung</button>
 </div>

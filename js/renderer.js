@@ -437,7 +437,7 @@ const TreeRenderer = (() => {
 
       if (hidden.length > 0) {
         html += `<span class="summary-chip summary-chip--more" id="${togId}"`
-              + ` onclick="document.querySelectorAll('.${togId}').forEach(e=>e.style.display='inline-flex');document.getElementById('${togId}').style.display='none'"`
+              + ` data-app="showMoreChips" data-arg="${togId}"`
               + `>${esc(I18n.t('renderer.more', { n: hidden.length }))}</span>`;
         html += hidden.map(e => {
           const chip = renderResChip(e);
@@ -488,7 +488,7 @@ const TreeRenderer = (() => {
     const bodyId = `rb_${index}_${Math.random().toString(36).slice(2, 7)}`;
 
     return `<div class="rule-card ${cls}" data-effect="${cls}" data-search="${esc(searchText)}">`
-         + `<div class="rule-hdr" role="button" tabindex="0" aria-expanded="false" aria-controls="${bodyId}" onclick="TreeRenderer.toggleRule('${bodyId}',this)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();TreeRenderer.toggleRule('${bodyId}',this)}">`
+         + `<div class="rule-hdr" role="button" tabindex="0" aria-expanded="false" aria-controls="${bodyId}" data-app="toggleRule" data-arg="${bodyId}">`
          + `<span class="effect-badge">${badge}</span>`
          + `<span class="rule-title">${titleText}</span>`
          + (body ? `<span class="rule-toggle">&#x25B6;</span>` : '')
@@ -544,7 +544,7 @@ const TreeRenderer = (() => {
 
     // Accordion header
     let html = `<div class="acc-panel">`;
-    html += `<div class="acc-hdr is-open" role="button" tabindex="0" aria-expanded="true" aria-controls="${bodyId}" onclick="TreeRenderer.toggleAccordion('${bodyId}',this)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();TreeRenderer.toggleAccordion('${bodyId}',this)}">`;
+    html += `<div class="acc-hdr is-open" role="button" tabindex="0" aria-expanded="true" aria-controls="${bodyId}" data-app="toggleAccordion" data-arg="${bodyId}">`;
     html += `<span class="acc-hdr-icon">&#x1F4CB;</span>`;
     html += `<div class="acc-hdr-info">`;
     html += `<div class="acc-hdr-title">${esc(shortId)}</div>`;
@@ -582,8 +582,8 @@ const TreeRenderer = (() => {
 
     // Expand/collapse buttons
     html += `<div class="policy-hdr-ctrl">`;
-    html += `<button class="ctrl-btn" onclick="TreeRenderer.expandAll()">${esc(I18n.t('renderer.expandAll'))}</button>`;
-    html += `<button class="ctrl-btn" onclick="TreeRenderer.collapseAll()">${esc(I18n.t('renderer.collapseAll'))}</button>`;
+    html += `<button class="ctrl-btn" data-app="expandAll">${esc(I18n.t('renderer.expandAll'))}</button>`;
+    html += `<button class="ctrl-btn" data-app="collapseAll">${esc(I18n.t('renderer.collapseAll'))}</button>`;
     html += `</div>`;
 
     // Rules — for PolicySet render child policies as sections, otherwise flat rules
@@ -636,7 +636,13 @@ const TreeRenderer = (() => {
     // Accordion-Panels selbst bleiben offen, damit Steuerelemente erreichbar bleiben
   }
 
-  return { render, toggleAccordion, toggleRule, expandAll, collapseAll };
+  // Zeigt die zunächst ausgeblendeten Chips der Zusammenfassung
+  function showMoreChips(togId, moreEl) {
+    document.querySelectorAll(`.${togId}`).forEach(el => { el.style.display = 'inline-flex'; });
+    moreEl.style.display = 'none';
+  }
+
+  return { render, toggleAccordion, toggleRule, expandAll, collapseAll, showMoreChips };
 })();
 
 export { TreeRenderer };
