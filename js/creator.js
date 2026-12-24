@@ -129,7 +129,8 @@ const PolicyCreator = (() => {
     if (!('conditionOp' in r)) r.conditionOp = 'AND';
   }
 
-  let _state = _loadState();
+  let _state    = _loadState();
+  let _notSaved = false; // Der letzte Stand ließ sich nicht im sessionStorage ablegen
 
   function _defaultPolicy() {
     return sanitizePolicy({ combiningAlg: COMBINING_ALGS[0].value, target: _defaultTarget(), rules: [] });
@@ -185,14 +186,20 @@ const PolicyCreator = (() => {
   }
 
   function _saveState() {
+    const wasNotSaved = _notSaved;
+    _notSaved = false;
     try {
       const json = JSON.stringify(_state);
       if (json.length > SESSION_MAX_BYTES) throw new Error('Too large');
       sessionStorage.setItem(SESSION_KEY, json);
     } catch {
-      // Lieber nichts wiederherstellen als einen veralteten Stand
+      // Lieber nichts wiederherstellen als einen veralteten Stand. Das gilt auch für den Graphen,
+      // der sonst beim Neuladen als einziger übrig bliebe.
       sessionStorage.removeItem(SESSION_KEY);
+      NodeEditor.clearSession();
+      _notSaved = true;
     }
+    if (_notSaved !== wasNotSaved) _updateModeNotice();
   }
 
   // ── XML Generation ─────────────────────────────────────────────────────
@@ -523,7 +530,7 @@ const PolicyCreator = (() => {
       const restored = NodeEditor.init(area, _onNodePolicyChange, _download, {
         hasWork:  _hasWork,
         onAccept: () => { _state.rootType = 'Policy'; _state.policy = _defaultPolicy(); },
-        isCurrent: policy => !_hasWork() || _sameData(policy, _state.policy),
+        isCurrent: policy => _sameData(policy, _state.policy),
       });
       // If state was restored from sessionStorage, skip setPolicy (would overwrite layout).
       // Otherwise build the canvas from current form state.
@@ -568,12 +575,15 @@ const PolicyCreator = (() => {
     _schedulePreview();
   }
 
-  // Node-Editor und Simulator arbeiten nur mit einer einzelnen Policy
   function _updateModeNotice(tab = _creatorTab) {
     const el = document.getElementById('creator-mode-notice');
     if (!el) return;
-    el.style.display = _state.rootType === 'PolicySet' && tab !== 'form' ? '' : 'none';
-    el.textContent   = I18n.t('creator.ps.formOnly');
+    const messages = [];
+    // Node-Editor und Simulator arbeiten nur mit einer einzelnen Policy
+    if (_state.rootType === 'PolicySet' && tab !== 'form') messages.push(I18n.t('creator.ps.formOnly'));
+    if (_notSaved) messages.push(I18n.t('creator.notSaved'));
+    el.style.display = messages.length ? '' : 'none';
+    el.textContent   = messages.join(' ');
   }
 
   function _switchCreatorTab(tab) {

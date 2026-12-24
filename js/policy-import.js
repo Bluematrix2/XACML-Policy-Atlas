@@ -8,10 +8,11 @@
 
 import { CONDITION_CATEGORIES, CONDITION_DATA_TYPES } from './constants.js';
 import {
-  MATCH_CATEGORIES, normalizeEffect, sanitizeExpr, simpleConditionToExpr, splitFunction,
+  MATCH_CATEGORIES, matchHasValue, normalizeEffect, sanitizeExpr, simpleConditionToExpr, splitFunction,
 } from './policy-model.js';
 
-const MAX_GROUPS = 256;
+const MAX_GROUPS  = 256;
+const MAX_MATCHES = 20000; // in der ganzen Policy nach dem Ausmultiplizieren
 
 const CAT_URI = {
   subject:  CONDITION_CATEGORIES[0].value,
@@ -33,6 +34,16 @@ class ImportError extends Error {
   }
 }
 
+// Gesammelte Gründe gegen den Import
+class Blocking extends Set {
+  matchCount = 0;
+
+  // Pflichtangabe. Ohne sie würde der Creator den Standardwert einsetzen oder den Teil weglassen.
+  require(name, value) {
+    if (!value.trim() || value === '__custom__') this.add(`${name} "${value}"`);
+  }
+}
+
 // ── Target ──────────────────────────────────────────────────────────────
 
 function convertMatch(m, blocking) {
@@ -44,9 +55,10 @@ function convertMatch(m, blocking) {
   if (v.extension) blocking.add('InstanceIdentifier/@extension');
 
   const valueType = v.dataType === 'CV' ? 'cv' : v.dataType === 'II' ? 'ii' : 'simple';
-  const isEmpty   = valueType === 'cv' ? !v.code && !v.codeSystem : valueType === 'ii' ? !v.root : !v.value;
-  if (isEmpty) blocking.add('AttributeValue ""');
-  return {
+  blocking.require('MatchId', m.matchId);
+  blocking.require('AttributeId', d.attributeId);
+  blocking.require('DataType', v.dataTypeUri);
+  const match = {
     cat:          m.cat,
     attributeId:  d.attributeId,
     matchId:      m.matchId,
@@ -58,14 +70,19 @@ function convertMatch(m, blocking) {
     iiRoot:       v.root || '',
     mustBePresent: d.mustBePresent,
   };
+  if (!matchHasValue(match)) blocking.add('AttributeValue ""');
+  return match;
 }
 
 // Der Creator kennt nur ODER-Gruppen aus UND-Matches. Mehrere AnyOf (UND) werden dazu ausmultipliziert.
 function convertTarget(target, blocking) {
+  const countMatches = list => list.reduce((n, g) => n + g.length, 0);
   let groups = [[]];
   for (const anyOf of (target ? target.anyOf : [])) {
     if (anyOf.length === 0 || anyOf.some(g => g.length === 0)) { blocking.add('AnyOf/AllOf ∅'); continue; }
     if (groups.length * anyOf.length > MAX_GROUPS) { blocking.add(`Target > ${MAX_GROUPS}`); break; }
+    blocking.matchCount += countMatches(groups) * anyOf.length + countMatches(anyOf) * groups.length;
+    if (blocking.matchCount > MAX_MATCHES) { blocking.add(`Match > ${MAX_MATCHES}`); break; }
     const converted = anyOf.map(g => g.map(m => convertMatch(m, blocking)));
     groups = groups.flatMap(left => converted.map(right => [...left, ...right]));
   }
@@ -79,8 +96,10 @@ const DESIGNATORS = ['SubjectAttr', 'ResourceAttr', 'ActionAttr', 'EnvAttr', 'At
 function convertExpr(node, blocking) {
   if (DESIGNATORS.includes(node.nodeType)) {
     if (node.issuer) blocking.add('Issuer');
+    blocking.require('AttributeId', node.attributeId);
     return { ...node, nodeType: 'Attr' };
   }
+  if (node.nodeType === 'Apply' || node.nodeType === 'Function') blocking.require('FunctionId', node.functionId);
   if (node.nodeType === 'Apply') return { ...node, args: node.args.map(a => convertExpr(a, blocking)) };
   if (node.nodeType === 'Value' && node.hasMarkup) blocking.add(`AttributeValue ${node.dataTypeUri}`);
   if (node.nodeType === 'Unsupported') blocking.add(node.name);
@@ -151,7 +170,7 @@ function convertPolicy(p, version, blocking) {
 // die Entscheidung der Regeln aber nicht ändern. Wirft ImportError, wenn die Policy sonst
 // etwas anderes bedeuten würde.
 function importPolicy(parsed) {
-  const blocking = new Set();
+  const blocking = new Blocking();
   const omitted  = [];
   for (const name of Object.keys(parsed.notRepresented)) {
     if (OPTIONAL_ELEMENTS.has(name)) omitted.push(name); else blocking.add(name);

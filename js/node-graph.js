@@ -7,7 +7,7 @@
 //  Ausdrücke), reisen in den Daten des Regel- bzw. Policy-Knotens mit.
 // ================================================================
 
-import { CONDITION_CATEGORIES, CONDITION_FUNCTIONS } from './constants.js';
+import { CONDITION_CATEGORIES, CONDITION_DATA_TYPES, CONDITION_FUNCTIONS } from './constants.js';
 import {
   requireObject, requireArray, toText, oneOf, EFFECTS, VALUE_TYPES,
   sanitizeTarget, sanitizeExpr, sanitizePolicy, splitFunction, activeGroups,
@@ -45,11 +45,17 @@ const NODE_FLAG_FIELDS = {
   action:   ['mustBePresent'],
   resource: ['mustBePresent', 'wildcard'],
 };
+// Felder mit fester Auswahl. Fehlt der Wert, gilt der erste Eintrag, den auch die Oberfläche anzeigt.
+const values = options => options.map(o => o.value);
 const NODE_ENUM_FIELDS = {
-  version:   ['2.0', '3.0'],
-  effect:    EFFECTS,
-  valueType: VALUE_TYPES,
-  logic:     ['AND', 'OR'],
+  version:      ['2.0', '3.0'],
+  effect:       EFFECTS,
+  valueType:    VALUE_TYPES,
+  logic:        ['AND', 'OR'],
+  attrType:     ['role', 'id', 'ip', 'dns', 'custom'],
+  category:     values(CONDITION_CATEGORIES),
+  arg1DataType: values(CONDITION_DATA_TYPES),
+  arg2DataType: values(CONDITION_DATA_TYPES),
 };
 // Strukturierte Daten: Feld → Prüffunktion
 const NODE_OBJECT_FIELDS = {
@@ -58,6 +64,9 @@ const NODE_OBJECT_FIELDS = {
 };
 const MAX_NODES = 5000;
 const MAX_EDGES = 10000;
+// Ein Knoten kann an mehreren Regeln hängen und steht dann mehrfach in der Policy.
+const MAX_EXPANDED_LENGTH = 5 * 1024 * 1024;
+const KNOWN_ACTIONS       = ['read', 'write', 'delete', 'execute', '*'];
 
 // Baut aus beliebigen Daten einen gültigen Graphen oder wirft einen Fehler.
 // Ein unvollständig übernommener Graph könnte mehr erlauben als das Original,
@@ -85,26 +94,53 @@ function sanitizeGraph(raw) {
     const src  = requireObject(n.data || {}, 'node data');
     const data = { color: NODE_COLORS.includes(src.color) ? src.color : '' };
     for (const key of NODE_TEXT_FIELDS[n.type]) {
-      if (src[key] === undefined) continue;
-      data[key] = Object.hasOwn(NODE_ENUM_FIELDS, key)
-        ? oneOf(src[key], NODE_ENUM_FIELDS[key], '', key)
-        : toText(src[key]);
+      if (Object.hasOwn(NODE_ENUM_FIELDS, key)) data[key] = oneOf(src[key], NODE_ENUM_FIELDS[key], NODE_ENUM_FIELDS[key][0], key);
+      else if (src[key] !== undefined)          data[key] = toText(src[key]);
     }
     for (const key of NODE_FLAG_FIELDS[n.type] || []) data[key] = src[key] === true;
     for (const [key, sanitize] of Object.entries(NODE_OBJECT_FIELDS[n.type] || {})) {
       if (src[key]) data[key] = sanitize(src[key]);
     }
     if (n.type === 'condition') Object.assign(data, splitFunction(data.functionId, data.functionCustom));
+    // Eine Aktion außerhalb der Auswahlliste wird als eigener Wert angezeigt
+    if (n.type === 'action' && data.action !== 'custom' && !KNOWN_ACTIONS.includes(data.action)) {
+      data.customAction = data.action || '';
+      data.action       = 'custom';
+    }
     if (src._advOpen === true) data._advOpen = true;
     return { id, type: n.type, x: n.x, y: n.y, data };
   });
+  // Nur eine Policy wird exportiert. Regeln einer zweiten würden angezeigt, aber fehlen.
+  if (nodes.filter(n => n.type === 'policy').length !== 1) throw new Error('Exactly one policy required');
+
+  const connections = new Set();
   const edges = rawEdges.map(e => {
     requireObject(e, 'edge');
     const from = typeById.get(e.fromId), to = typeById.get(e.toId);
     if (!from || !ALLOWED_TARGETS[from].includes(to)) throw new Error('Invalid edge');
+    const connection = `${e.fromId} ${e.toId}`;
+    if (connections.has(connection)) throw new Error('Duplicate edge');
+    connections.add(connection);
     return { id: checkId(e.id), fromId: e.fromId, toId: e.toId };
   });
+  _checkConnections(nodes, edges);
   return { nodes, edges };
+}
+
+// Prüft die Größe der entstehenden Policy und dass alle Bedingungen einer Regel gleich verknüpft sind
+function _checkConnections(nodes, edges) {
+  const nodeById    = new Map(nodes.map(n => [n.id, n]));
+  const lengthById  = new Map(nodes.map(n => [n.id, JSON.stringify(n.data).length]));
+  const logicByRule = new Map();
+  let   expanded    = 0;
+  for (const { fromId, toId } of edges) {
+    expanded += lengthById.get(toId);
+    if (expanded > MAX_EXPANDED_LENGTH) throw new Error('Graph too large');
+    const { type, data } = nodeById.get(toId);
+    if (type !== 'condition') continue;
+    if (!logicByRule.has(fromId)) logicByRule.set(fromId, data.logic);
+    if (logicByRule.get(fromId) !== data.logic) throw new Error('Mixed condition logic');
+  }
 }
 
 // ── XACML mappings — aligned with form editor ───────────────────────────
@@ -114,7 +150,6 @@ const SUBJECT_ATTR_IDS = {
   ip:   'urn:oasis:names:tc:xacml:1.0:subject:authn-locality:ip-address',
   dns:  'urn:oasis:names:tc:xacml:1.0:subject:authn-locality:dns-name',
 };
-const KNOWN_ACTIONS  = ['read', 'write', 'delete', 'execute', '*'];
 const DATA_TYPE_STR  = 'http://www.w3.org/2001/XMLSchema#string';
 
 // ── Match ↔ Knoten ──────────────────────────────────────────────────────
@@ -183,12 +218,12 @@ function conditionToNodeData(c, logic) {
 
 // ── Graph → Policy ──────────────────────────────────────────────────────
 
-// Regelknoten der Policy in Reihenfolge der Regeln
+// Regelknoten der Policy in Reihenfolge der Regeln. Eine nicht verbundene Regel gehört nicht zur Policy.
 function policyRuleNodes({ nodes, edges }) {
-  const pNode     = nodes.find(n => n.type === 'policy');
-  const ruleNodes = nodes.filter(n => n.type === 'rule');
-  const connected = pNode ? ruleNodes.filter(n => edges.some(e => e.fromId === pNode.id && e.toId === n.id)) : [];
-  return connected.length ? connected : ruleNodes;
+  const pNode = nodes.find(n => n.type === 'policy');
+  if (!pNode) return [];
+  const connected = new Set(edges.filter(e => e.fromId === pNode.id).map(e => e.toId));
+  return nodes.filter(n => n.type === 'rule' && connected.has(n.id));
 }
 
 // Match- bzw. Condition-Knoten einer Regel in Reihenfolge der Modell-Einträge

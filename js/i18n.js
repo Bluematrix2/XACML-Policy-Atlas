@@ -52,6 +52,7 @@ const TRANSLATIONS = {
     'confirm.delete.text': 'Entfernen?',
     'confirm.delete.yes':  'Ja',
     'confirm.delete.no':   'Abbrechen',
+    'confirm.clear.unsaved': 'Es gibt ungespeicherte Änderungen. Trotzdem alle Policies entfernen?',
 
     // ── Content tabs ──
     'ctab.viz':    '📊 Visualizer',
@@ -131,14 +132,14 @@ const TRANSLATIONS = {
     'toast.mapping.updated':      '\u201e{name}\u201c wurde aktualisiert.',
     'toast.mapping.loaded':       '\u201e{name}\u201c wurde erfolgreich geladen.',
     'toast.mapping.restored.one': '1 Mapping-Tabelle wiederhergestellt.',
-    'toast.mapping.restored.many':'{n} Mapping-Tabellen wiederhergestellt.',
     'toast.mapping.full':         'Speicher voll \u2013 Mapping-Tabelle wurde nur temporär geladen.',
-    'toast.mapping.cleared':      'Alle Mapping-Tabellen wurden entfernt.',
+    'toast.mapping.cleared':      'Die Mapping-Tabelle wurde entfernt.',
     'toast.enf.loaded':           '✓ {n} Ressourcen geladen',
     'toast.csv.err':              'CSV-Fehler: {msg}',
     'toast.enf.err':              'Enforcement-CSV-Fehler: {msg}',
 
     // ── Mapping CSV button tooltip ──
+    'csv.clear.title': 'Mapping-Tabelle entfernen',
     'csv.tooltip.none': 'Keine Mapping-Tabelle geladen',
     'csv.tooltip.item': '{name} ({kb} KB, geladen: {date})',
 
@@ -563,6 +564,8 @@ const TRANSLATIONS = {
     'creator.condition.expr': 'Übernommene Bedingung. Sie muss zusätzlich erfüllt sein und lässt sich hier nur entfernen:',
     'creator.ps.formOnly': 'Der Creator enthält ein PolicySet. Node-Editor und Simulator arbeiten nur mit einer einzelnen Policy. Bitte im Formular-Editor weiterarbeiten.',
     'creator.xml.split': 'In XACML 2.0 auf mehrere Regeln verteilt, weil sich die ODER-Gruppen nicht in einem Target ausdrücken lassen',
+    'creator.notSaved': 'Die Eingaben sind zu groß, um sie für ein Neuladen der Seite zu merken. Bitte das XML herunterladen, bevor du die Seite verlässt.',
+    'creator.err.conditionFunction': 'Eine Bedingung hat keine Funktion. Bitte die Funktion angeben oder die Bedingung entfernen.',
     'creator.err.target20': 'Die ODER-Gruppen im Target der Policy lassen sich in XACML 2.0 nicht ausdrücken. Bitte XACML 3.0 wählen oder die Gruppen ändern.',
     'creator.err.category20': 'Eine übernommene Bedingung verwendet eine Kategorie, die es in XACML 2.0 nicht gibt. Bitte XACML 3.0 wählen.',
     'creator.import.blocked': 'Der Creator kann diese Policy nicht übernehmen, ohne ihre Bedeutung zu ändern. Bitte im XML-Editor bearbeiten.\n\nNicht unterstützt:\n{list}',
@@ -637,8 +640,9 @@ const TRANSLATIONS = {
     'sim.trace.policyTarget': 'Policy-Target',
     'sim.notice.title': 'Hinweise zur Auswertung:',
     'sim.notice.star': 'Der Wert „*" wird mit string-equal wörtlich verglichen und ist kein Platzhalter.',
-    'sim.notice.regex': 'Der reguläre Ausdruck „{pattern}" ist ungültig oder zu aufwendig.',
+    'sim.notice.regex': 'Der reguläre Ausdruck „{pattern}" ist ungültig, zu aufwendig oder enthält Syntax, die der Simulator nicht auswertet.',
     'sim.notice.function': 'Die Funktion „{name}" wertet der Simulator nicht aus.',
+    'sim.notice.noFunction': 'Eine Bedingung hat keine Funktion.',
     'sim.notice.codeSystem': 'Der Request nennt kein Codesystem. Verglichen wurde nur der Code (Schreibweise mit Codesystem: code@codeSystem).',
     'sim.notice.expression': 'Eine übernommene Bedingung wertet der Simulator nicht aus.',
     'sim.notice.algorithm': 'Den Kombinations-Algorithmus „{name}" wertet der Simulator nicht aus.',
@@ -705,6 +709,7 @@ const TRANSLATIONS = {
     'confirm.delete.text': 'Remove?',
     'confirm.delete.yes':  'Yes',
     'confirm.delete.no':   'Cancel',
+    'confirm.clear.unsaved': 'There are unsaved changes. Remove all policies anyway?',
 
     // ── Content tabs ──
     'ctab.viz':    '📊 Visualizer',
@@ -784,14 +789,14 @@ const TRANSLATIONS = {
     'toast.mapping.updated':      '"{name}" updated.',
     'toast.mapping.loaded':       '"{name}" loaded successfully.',
     'toast.mapping.restored.one': '1 mapping table restored.',
-    'toast.mapping.restored.many':'{n} mapping tables restored.',
     'toast.mapping.full':         'Storage full – mapping table was only loaded temporarily.',
-    'toast.mapping.cleared':      'All mapping tables removed.',
+    'toast.mapping.cleared':      'Mapping table removed.',
     'toast.enf.loaded':           '✓ {n} resources loaded',
     'toast.csv.err':              'CSV error: {msg}',
     'toast.enf.err':              'Enforcement CSV error: {msg}',
 
     // ── Mapping CSV button tooltip ──
+    'csv.clear.title': 'Remove mapping table',
     'csv.tooltip.none': 'No mapping table loaded',
     'csv.tooltip.item': '{name} ({kb} KB, loaded: {date})',
 
@@ -1216,6 +1221,8 @@ const TRANSLATIONS = {
     'creator.condition.expr': 'Imported condition. It must also be satisfied and can only be removed here:',
     'creator.ps.formOnly': 'The creator holds a PolicySet. The node editor and the simulator only work with a single policy. Please continue in the form editor.',
     'creator.xml.split': 'Split into several rules for XACML 2.0 because one target cannot express these OR groups',
+    'creator.notSaved': 'The content is too large to be kept when the page is reloaded. Please download the XML before you leave the page.',
+    'creator.err.conditionFunction': 'A condition has no function. Please enter the function or remove the condition.',
     'creator.err.target20': 'XACML 2.0 cannot express the OR groups in the target of the policy. Please select XACML 3.0 or change the groups.',
     'creator.err.category20': 'An imported condition uses a category that XACML 2.0 does not have. Please select XACML 3.0.',
     'creator.import.blocked': 'The creator cannot load this policy without changing its meaning. Please edit it in the XML editor.\n\nNot supported:\n{list}',
@@ -1290,8 +1297,9 @@ const TRANSLATIONS = {
     'sim.trace.policyTarget': 'Policy target',
     'sim.notice.title': 'Notes on this evaluation:',
     'sim.notice.star': 'The value "*" is compared literally by string-equal. It is not a wildcard.',
-    'sim.notice.regex': 'The regular expression "{pattern}" is invalid or too expensive.',
+    'sim.notice.regex': 'The regular expression "{pattern}" is invalid, too expensive or uses syntax that the simulator does not evaluate.',
     'sim.notice.function': 'The simulator does not evaluate the function "{name}".',
+    'sim.notice.noFunction': 'A condition has no function.',
     'sim.notice.codeSystem': 'The request names no code system. Only the code was compared (notation with code system: code@codeSystem).',
     'sim.notice.expression': 'The simulator does not evaluate an imported condition of this policy.',
     'sim.notice.algorithm': 'The simulator does not evaluate the combining algorithm "{name}".',

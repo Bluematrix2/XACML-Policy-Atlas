@@ -8,7 +8,7 @@
 
 import {
   MATCH_CATEGORIES, activeGroups, matchHasValue,
-  effectiveAttributeId, effectiveMatchId, effectiveDataType, conditionToExpr,
+  effectiveAttributeId, effectiveMatchId, effectiveDataType, conditionToExpr, hasUnfinishedCondition,
 } from './policy-model.js';
 import { I18n } from './i18n.js';
 import { CONDITION_CATEGORIES, RULE_COMBINING_ALGS, POLICY_COMBINING_ALGS } from './constants.js';
@@ -190,6 +190,7 @@ function exprXml(node, ver, ind) {
 }
 
 function conditionXml(rule, ver, ind) {
+  if (hasUnfinishedCondition(rule)) throw new NotExpressibleError('creator.err.conditionFunction');
   const expr = conditionToExpr(rule);
   return expr ? `${ind}<Condition>\n${exprXml(expr, ver, ind + '  ')}\n${ind}</Condition>` : '';
 }

@@ -4,6 +4,8 @@
 //  CSV PARSER
 // ================================================================
 
+const MAX_CSV_COLUMNS = 50; // Jede Zeile erhält alle Spalten der Kopfzeile
+
 const CSVParser = (() => {
 
   function parse(csvText) {
@@ -11,6 +13,7 @@ const CSVParser = (() => {
     if (lines.length < 2) throw new Error('CSV ist leer');
 
     const headers = lines[0].split(';').map(h => h.trim());
+    if (headers.length > MAX_CSV_COLUMNS) throw new Error(`CSV hat mehr als ${MAX_CSV_COLUMNS} Spalten`);
     const idIdx    = headers.indexOf('id');
     const labelIdx = headers.indexOf('label');
     if (idIdx < 0 || labelIdx < 0) throw new Error('CSV muss "id" und "label" Spalten enthalten');

@@ -92,6 +92,9 @@
   <button class="hbtn hbtn-example" id="example-btn" data-app="loadExample"
           data-i18n-title="hdr.example.title" title="Beispiel-Policy laden (Physician Access)"><span data-i18n="hdr.example.btn">&#x25B6; Beispiel laden</span></button>
   <button class="hbtn" id="csv-btn" data-app="triggerCSV" title="Keine Mapping-Tabelle geladen"><span data-i18n="hdr.csv.btn">&#x1F4C4; Mapping-CSV laden</span><span class="mapping-status-dot" id="mappingStatusDot" data-state="none"></span></button>
+  <button class="hbtn" id="csv-clear-btn" data-app="clearAllMappings" style="display:none"
+          data-i18n-title="csv.clear.title" data-i18n-aria="csv.clear.title"
+          title="Mapping-Tabelle entfernen" aria-label="Mapping-Tabelle entfernen">&#x2715;</button>
   <input type="file" id="csv-input" accept=".csv" style="display:none" data-app-change="loadCSV">
   <button class="hbtn" id="enf-btn" data-app="triggerEnforcement"><span data-i18n="hdr.enf.btn">&#x1F4CA; Enforcement-CSV</span></button>
   <input type="file" id="enf-input" accept=".csv" style="display:none" data-app-change="loadEnforcement">

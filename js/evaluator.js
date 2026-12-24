@@ -9,7 +9,7 @@
 
 import { condCatToKey, RULE_COMBINING_ALGS } from './constants.js';
 import {
-  activeGroups, matchHasValue, matchValueText, activeConditions, conditionFunction,
+  activeGroups, matchHasValue, matchValueText, conditionFunction,
   effectiveAttributeId, effectiveMatchId, exprText, splitList, shortName,
 } from './policy-model.js';
 
@@ -25,7 +25,8 @@ function emptyRequest() {
 function addAttribute(request, cat, attrId, value) {
   if (!REQUEST_CATEGORIES.includes(cat) || !attrId) return;
   const values = request[cat][attrId] || (request[cat][attrId] = []);
-  if (!values.includes(value)) values.push(value);
+  const text = value.trim(); // wie bei den Werten der Policy
+  if (!values.includes(text)) values.push(text);
 }
 
 const valuesOf = (request, cat, attrId) => (REQUEST_CATEGORIES.includes(cat) && request[cat][attrId]) || [];
@@ -35,7 +36,7 @@ const valuesOf = (request, cat, attrId) => (REQUEST_CATEGORIES.includes(cat) && 
 // Wert als vergleichbare Zahl bzw. Zeichenkette oder null, wenn er für den Typ ungültig ist
 const PARSE = {
   integer: s => (/^[+-]?\d+$/.test(s) ? BigInt(s.replace(/^\+/, '')) : null),
-  double:  s => (/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s) ? Number(s) : null),
+  double:  s => (/^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i.test(s) ? Number(s) : null),
   boolean: s => ({ true: true, 1: true, false: false, 0: false }[s] ?? null),
   date:    s => {
     const m = /^(\d{4}-\d\d-\d\d)(Z|[+-]\d\d:\d\d)?$/.exec(s);
@@ -74,11 +75,11 @@ async function compare(fnUri, first, second, ctx) {
     case 'dateTime-equal':           return equalAs('dateTime', a, b);
     case 'string-regexp-match': {
       const result = await ctx.regexTest(a, b);
-      if (result === null) ctx.note('sim.notice.regex', { pattern: a });
+      if (result === null) ctx.unsupported('sim.notice.regex', { pattern: a });
       return result;
     }
     default:
-      ctx.note('sim.notice.function', { name: fnUri });
+      ctx.unsupported('sim.notice.function', { name: fnUri });
       return null;
   }
 }
@@ -104,7 +105,7 @@ function compareMatchValue(m, actual, ctx) {
     return root === '*' || root.toLowerCase() === actual.trim().toLowerCase();
   }
   if (m.valueType !== 'simple') {
-    ctx.note('sim.notice.function', { name: fnUri });
+    ctx.unsupported('sim.notice.function', { name: fnUri });
     return null;
   }
   return compare(fnUri, m.value, actual, ctx);
@@ -150,7 +151,10 @@ async function evaluateCondition(c, request, ctx) {
   const values   = valuesOf(request, condCatToKey(c.arg1Cat), c.arg1AttrId);
   const expected = c.arg2Value;
   let match;
-  if (fn === 'string-at-least-one-member-of') {
+  if (!fnUri) {
+    ctx.unsupported('sim.notice.noFunction');
+    match = null;
+  } else if (fn === 'string-at-least-one-member-of') {
     match = splitList(expected).some(v => values.includes(v));
   } else if (values.length !== 1) {
     match = null; // „one-and-only" verlangt genau einen Wert
@@ -166,13 +170,13 @@ async function evaluateCondition(c, request, ctx) {
 async function evaluateConditions(rule, request, ctx) {
   const checks = [];
   if (rule.conditionExpr) {
-    ctx.note('sim.notice.expression');
+    ctx.unsupported('sim.notice.expression');
     checks.push({ expression: exprText(rule.conditionExpr), match: null, index: -1 });
   }
   const own = [];
-  for (const c of activeConditions(rule)) {
+  for (const [index, c] of rule.conditions.entries()) {
     const check = await evaluateCondition(c, request, ctx);
-    checks.push({ ...check, index: rule.conditions.indexOf(c) });
+    checks.push({ ...check, index });
     own.push(check.match);
   }
   if (checks.length === 0) return { match: true, checks };
@@ -195,7 +199,9 @@ function overrides(results, strong, strongInd, weak, weakInd) {
   return 'NotApplicable';
 }
 
-function combine(algorithm, results, ctx) {
+// unknownEffects: Effects von Regeln, die nur der Simulator nicht auswerten kann. Für den PDP können sie
+// zutreffen, deshalb dürfen sie hier nicht wie ein XACML-Fehler als „trifft nicht zu" enden.
+function combine(algorithm, results, unknownEffects, ctx) {
   switch (shortName(algorithm)) {
     case 'deny-overrides':
     case 'ordered-deny-overrides':
@@ -207,10 +213,12 @@ function combine(algorithm, results, ctx) {
       const first = results.find(r => r !== 'NotApplicable') || 'NotApplicable';
       return first.startsWith('Indeterminate') ? 'Indeterminate' : first;
     }
-    case 'deny-unless-permit': return results.includes('Permit') ? 'Permit' : 'Deny';
-    case 'permit-unless-deny': return results.includes('Deny')   ? 'Deny'   : 'Permit';
+    case 'deny-unless-permit':
+      return results.includes('Permit') ? 'Permit' : unknownEffects.has('Permit') ? 'Indeterminate' : 'Deny';
+    case 'permit-unless-deny':
+      return results.includes('Deny') ? 'Deny' : unknownEffects.has('Deny') ? 'Indeterminate' : 'Permit';
     default:
-      ctx.note('sim.notice.algorithm', { name: algorithm });
+      ctx.unsupported('sim.notice.algorithm', { name: algorithm });
       return 'Indeterminate';
   }
 }
@@ -239,14 +247,17 @@ async function evaluatePolicy(policy, request, regexTest) {
   const notices = new Map();
   const ctx = {
     regexTest,
+    isUnsupported: false,
     note: (key, params = {}) => notices.set(JSON.stringify([key, params]), { key, params }),
+    // Hinweis auf etwas, das ein PDP auswerten würde
+    unsupported(key, params) { this.isUnsupported = true; this.note(key, params); },
   };
 
   const policyTarget  = await evaluateTarget(policy.target, request, ctx);
   const combiningAlg  = policy.combiningAlg || RULE_COMBINING_ALGS[0].value; // Standard wie beim XML-Export
   const firstApplies  = shortName(combiningAlg) === 'first-applicable';
   let   skip          = policyTarget.match === false;
-  const results = [], ruleTraces = [];
+  const results = [], ruleTraces = [], unknownEffects = new Set();
   for (const rule of policy.rules) {
     const trace = {
       ruleId: rule.id, ruleName: rule.description || rule.id, ruleEffect: rule.effect, skipped: skip,
@@ -254,13 +265,15 @@ async function evaluatePolicy(policy, request, regexTest) {
     };
     ruleTraces.push(trace);
     if (skip) continue;
+    ctx.isUnsupported = false;
     Object.assign(trace, await evaluateRule(rule, request, ctx));
+    if (trace.decision === 'Indeterminate' && ctx.isUnsupported) unknownEffects.add(rule.effect);
     results.push(trace.decision === 'Indeterminate' ? `Indeterminate${rule.effect[0]}` : trace.decision);
     if (firstApplies && trace.decision !== 'NotApplicable') skip = true;
   }
 
   let decision = 'NotApplicable';
-  if (policyTarget.match !== false) decision = combine(combiningAlg, results, ctx);
+  if (policyTarget.match !== false) decision = combine(combiningAlg, results, unknownEffects, ctx);
   if (policyTarget.match === null && !(policy.version === '3.0' && decision === 'NotApplicable')) decision = 'Indeterminate';
   return {
     decision, policyId: policy.id, combiningAlg,

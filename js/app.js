@@ -388,6 +388,7 @@ const App = (() => {
       sizeBytes: new Blob([csvContent]).size,
       data: csvContent
     };
+    removeStoredMappings(); // Es gilt immer nur eine Tabelle, die zuletzt geladene
     try {
       localStorage.setItem(storageKey(filename), JSON.stringify(entry));
       return true;
@@ -399,27 +400,29 @@ const App = (() => {
     }
   }
 
-  function getAllStoredMappings() {
-    return Object.keys(localStorage)
-      .filter(k => k.startsWith(STORAGE_PREFIX))
-      .map(k => safeRestoreEntry(k))
-      .filter(Boolean);
+  const mappingKeys = () => Object.keys(localStorage).filter(k => k.startsWith(STORAGE_PREFIX));
+
+  function removeStoredMappings() {
+    mappingKeys().forEach(k => localStorage.removeItem(k));
   }
 
-  function safeRestoreEntry(key) {
-    try {
-      const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      localStorage.removeItem(key);
-      return null;
+  // Die zuletzt geladene Tabelle oder null. Frühere Versionen haben auch ersetzte Tabellen aufbewahrt.
+  function getStoredMapping() {
+    let newest = null;
+    for (const key of mappingKeys()) {
+      try {
+        const entry = JSON.parse(localStorage.getItem(key));
+        if (typeof entry.data !== 'string' || Number.isNaN(Date.parse(entry.loadedAt))) continue;
+        if (!newest || Date.parse(entry.loadedAt) > Date.parse(newest.loadedAt)) newest = entry;
+      } catch { /* unlesbarer Eintrag */ }
     }
+    return newest;
   }
 
   function clearAllMappings() {
-    Object.keys(localStorage)
-      .filter(k => k.startsWith(STORAGE_PREFIX))
-      .forEach(k => localStorage.removeItem(k));
+    removeStoredMappings();
+    LabelMapper.clear();
+    _refreshLabels();
     setMappingStatus('none');
     updateMappingTooltip();
     _showToast(I18n.t('toast.mapping.cleared'));
@@ -440,32 +443,38 @@ const App = (() => {
   }
 
   function updateMappingTooltip() {
-    const stored = getAllStoredMappings();
+    const stored = getStoredMapping();
     const btn = document.getElementById('csv-btn');
     if (!btn) return;
-    if (!stored.length) {
+    if (!stored) {
       btn.title = I18n.t('csv.tooltip.none');
       return;
     }
     const locale = I18n.getLang() === 'de' ? 'de-DE' : 'en-US';
-    btn.title = stored.map(e => {
-      const date = new Date(e.loadedAt).toLocaleString(locale);
-      const kb   = Math.round(e.sizeBytes / 1024);
-      return I18n.t('csv.tooltip.item', { name: e.filename, kb, date });
-    }).join('\n');
+    btn.title = I18n.t('csv.tooltip.item', {
+      name: stored.filename,
+      kb:   Math.round(stored.sizeBytes / 1024),
+      date: new Date(stored.loadedAt).toLocaleString(locale),
+    });
   }
 
-  function loadMappingIntoApp(_filename, csvContent) {
-    const entries = CSVParser.parse(csvContent);
-    LabelMapper.load(entries);
+  // Zeigt die Beschriftungen der aktuellen Mapping-Tabelle an
+  function _refreshLabels() {
+    const clearBtn = document.getElementById('csv-clear-btn');
+    if (clearBtn) clearBtn.style.display = LabelMapper.isLoaded() ? '' : 'none';
     const active = UIState.getActive();
     if (active) showPolicy(active);
     refreshSidebar();
   }
 
+  function loadMappingIntoApp(csvContent) {
+    LabelMapper.load(CSVParser.parse(csvContent));
+    _refreshLabels();
+  }
+
   function onMappingFileLoaded(filename, csvContent) {
     const isUpdate = !!localStorage.getItem(storageKey(filename));
-    loadMappingIntoApp(filename, csvContent);
+    loadMappingIntoApp(csvContent);
     saveMappingToStorage(filename, csvContent);
     setMappingStatus('loaded');
     updateMappingTooltip();
@@ -475,28 +484,33 @@ const App = (() => {
   }
 
   function restoreMappingsOnStartup() {
-    const stored = getAllStoredMappings();
-    if (!stored.length) return;
-    stored.forEach(entry => loadMappingIntoApp(entry.filename, entry.data));
-    const count = stored.length;
-    _showToast(count === 1
-      ? I18n.t('toast.mapping.restored.one')
-      : I18n.t('toast.mapping.restored.many', { n: count }));
+    const stored = getStoredMapping();
+    if (!stored) return;
+    try {
+      loadMappingIntoApp(stored.data);
+    } catch {
+      return; // Tabelle ist unbrauchbar
+    }
+    _showToast(I18n.t('toast.mapping.restored.one'));
     setMappingStatus('loaded');
     updateMappingTooltip();
   }
 
   function clearPolicies() {
+    _flushEditor();
+    if (_dirtyEdits.size > 0 && !confirm(I18n.t('confirm.clear.unsaved'))) return;
     UIState.clear();
+    _dirtyEdits.clear();
+    _resetEditor();
     refreshSidebar();
     _renderEmptyState();
+    if (_activeContentTab === 'xml-editor') switchContentTab('viz');
   }
 
   async function loadExample() {
     const EXAMPLE_FILE     = 'sample/ExamplePhysicianAccess.xml';
     const EXAMPLE_NAME     = 'ExamplePhysicianAccess.xml';
     const EXAMPLE_CSV      = 'sample/ExamplePhysicianAccess-mapping.csv';
-    const EXAMPLE_CSV_NAME = 'ExamplePhysicianAccess-mapping.csv';
     try {
       const [rXml, rCsv] = await Promise.all([fetch(EXAMPLE_FILE), fetch(EXAMPLE_CSV)]);
       if (!rXml.ok) throw new Error(`HTTP ${rXml.status}`);
@@ -504,7 +518,7 @@ const App = (() => {
       const idx    = _addDocument(text, _nameForNew(EXAMPLE_NAME));
       if (rCsv.ok) {
         const csvText = await rCsv.text();
-        loadMappingIntoApp(EXAMPLE_CSV_NAME, csvText);
+        loadMappingIntoApp(csvText);
       }
       // Load into Visualizer (background — no tab switch)
       refreshSidebar();
@@ -554,33 +568,30 @@ const App = (() => {
     return _hasUnsavedEdits(name) ? _uniqueName(name) : name;
   }
 
-  // Nimmt ein XML-Dokument auf und liefert seinen Index. Wirft bei ungültigem XML.
-  function _addDocument(text, name) {
-    const policy  = XACMLParser.parse(text, name);
-    policy.rawXml = text;
+  // Legt den Inhalt eines Dokuments fest und liefert seinen Index. Wirft bei ungültigem XML.
+  //   rawXml       angezeigter Stand
+  //   originalXml  Stand, auf den „Zurücksetzen" zurückgeht und ab dem Änderungen als ungespeichert gelten
+  function _registerDocument(name, rawXml, originalXml) {
+    const policy = Object.assign(XACMLParser.parse(rawXml, name), { rawXml, originalXml });
     invalidateValidationCache(name);
-    getOrComputeValidation(name, text);
-    if (editorState.policyId === name) editorState.policyId = null; // Editor lädt den neuen Inhalt
+    getOrComputeValidation(name, rawXml);
     return UIState.addOrReplace(policy);
   }
 
+  // Nimmt ein neues XML-Dokument auf und liefert seinen Index. Wirft bei ungültigem XML.
+  function _addDocument(text, name) {
+    const idx = _registerDocument(name, text, text);
+    if (editorState.policyId === name) editorState.policyId = null; // Editor lädt den neuen Inhalt
+    return idx;
+  }
+
   function activatePolicy(idx) {
-    // Flush current editor dirty state before switching (beats 500ms debounce)
-    if (_activeContentTab === 'xml-editor' && editor && editorState.policyId) {
-      const current = editorGetValue();
-      if (current !== editorState.originalXml) {
-        _dirtyEdits.set(editorState.policyId, current);
-      } else {
-        _dirtyEdits.delete(editorState.policyId);
-      }
-    }
+    _flushEditor();
     UIState.setActive(idx);
     const policy = UIState.getActive();
     if (policy) showPolicy(policy);
     refreshSidebar();
-    if (_activeContentTab === 'xml-editor' && policy && policy.rawXml) {
-      loadPolicyIntoEditor(policy.filename, policy.rawXml);
-    }
+    if (_activeContentTab === 'xml-editor' && policy && policy.rawXml) loadActiveIntoEditor();
   }
 
   function showPolicy(policy) {
@@ -683,10 +694,9 @@ const App = (() => {
     const policies = UIState.getAll();
     const idx = policies.findIndex(p => p.filename === policyId);
     if (idx < 0) return;
-    const policy = policies[idx];
     UIState.setActive(idx);
     refreshSidebar();
-    loadPolicyIntoEditor(policyId, policy.rawXml);
+    loadActiveIntoEditor();
     const cached = validationCache.get(policyId);
     if (cached && !cached.valid && cached.errors[0] && cached.errors[0].line) {
       const line = cached.errors[0].line;
@@ -818,7 +828,7 @@ const App = (() => {
     if (!policy || !policy.rawXml) return;
     UIState.setActive(idx);
     refreshSidebar();
-    loadPolicyIntoEditor(policy.filename, policy.rawXml);
+    loadActiveIntoEditor();
   }
 
   function handlePolicyEditInCreator(idx) {
@@ -850,21 +860,14 @@ const App = (() => {
     const filename  = policies[idx] && policies[idx].filename;
     if (filename) _dirtyEdits.delete(filename);
     const wasActive = UIState.remove(idx);
+    if (editorState.policyId === filename) _resetEditor();
     refreshSidebar();
-    const remaining = UIState.getAll();
-    if (!remaining.length) {
+    if (!UIState.getActive()) {
       _renderEmptyState();
-      editorState.policyId    = null;
-      editorState.originalXml = '';
-      editorState.isDirty     = false;
-      editorSetValue('');
-      updateDirtyIndicator();
-      const statusEl = document.getElementById('editorValidationStatus');
-      if (statusEl) statusEl.textContent = '';
+      _resetEditor();
       if (_activeContentTab === 'xml-editor') switchContentTab('viz');
     } else if (wasActive) {
-      const newActive = UIState.getActive();
-      if (newActive) showPolicy(newActive);
+      activatePolicy(UIState.getActiveIdx());
     }
   }
 
@@ -915,9 +918,15 @@ const App = (() => {
   }
 
   function loadCreatorXmlIntoEditor(xmlString, filename) {
-    switchTab('viz').then(() => {
-      loadPolicyIntoEditor(_nameForNew(filename), xmlString);
-    });
+    try {
+      const idx = _addDocument(xmlString, _nameForNew(filename));
+      switchTab('viz').then(() => {
+        activatePolicy(idx);
+        switchContentTab('xml-editor');
+      });
+    } catch (e) {
+      alert(I18n.t('editor.err.render', { msg: e.message }));
+    }
   }
 
   // ── Enforcement ──
@@ -1368,21 +1377,8 @@ const App = (() => {
       editorPanel.style.display = 'flex';
       _initEditor();
       const active = UIState.getActive();
-      if (active && active.rawXml && editorState.policyId !== active.filename) {
-        editorState.policyId    = active.filename;
-        editorState.originalXml = active.rawXml;
-        editorState.mode        = 'edit';
-        const savedDirty = _dirtyEdits.get(active.filename);
-        editorState.isDirty = !!savedDirty;
-        setTimeout(() => {
-          editorSetValue(savedDirty || active.rawXml);
-          updateDirtyIndicator();
-          validateXmlInline(savedDirty || active.rawXml);
-          editor && editor.refresh();
-        }, 0);
-      } else {
-        setTimeout(() => editor && editor.refresh(), 0);
-      }
+      if (active && active.rawXml && editorState.policyId !== active.filename) _showInEditor(active);
+      setTimeout(() => editor && editor.refresh(), 0);
     } else {
       content.style.display     = '';
       editorPanel.style.display = 'none';
@@ -1446,7 +1442,20 @@ const App = (() => {
     a.download = filename;
     a.click();
     URL.revokeObjectURL(a.href);
-    editorState.originalXml = content;
+    // Der heruntergeladene Stand ist jetzt der gespeicherte. Ungültiges XML bleibt eine offene Änderung.
+    _setBaseline(content);
+  }
+
+  // Macht xml zum gespeicherten Stand des Dokuments im Editor, damit Editor und Visualizer übereinstimmen
+  function _setBaseline(xml) {
+    if (editorState.policyId) {
+      try {
+        _registerDocument(editorState.policyId, xml, xml);
+      } catch { return; }
+      const active = UIState.getActive();
+      if (active) showPolicy(active);
+    }
+    editorState.originalXml = xml;
     editorState.isDirty     = false;
     _dirtyEdits.delete(editorState.policyId);
     updateDirtyIndicator();
@@ -1459,10 +1468,7 @@ const App = (() => {
 
   function confirmReset() {
     editorSetValue(editorState.originalXml);
-    editorState.isDirty = false;
-    _dirtyEdits.delete(editorState.policyId);
-    updateDirtyIndicator();
-    refreshSidebar();
+    _setBaseline(editorState.originalXml);
     validateXmlInline(editorState.originalXml);
     hideEditorError();
     document.getElementById('editorResetConfirm').style.display = 'none';
@@ -1478,18 +1484,14 @@ const App = (() => {
     if (!validation.success) { showEditorError(validation.error); return; }
     hideEditorError();
     try {
-      const fname  = editorState.policyId || 'edited-policy.xml';
-      const policy = XACMLParser.parse(xml, fname);
-      policy.rawXml = xml;
+      const fname = editorState.policyId || _uniqueName('edited-policy.xml');
       // Keep dirty state: user has not downloaded/saved yet.
       // Only update _dirtyEdits to ensure the applied xml is tracked.
       if (xml !== editorState.originalXml) {
         _dirtyEdits.set(fname, xml);
         editorState.isDirty = true;
       }
-      invalidateValidationCache(fname);
-      getOrComputeValidation(fname, xml);
-      const idx    = UIState.addOrReplace(policy);
+      const idx = _registerDocument(fname, xml, editorState.policyId ? editorState.originalXml : xml);
       switchContentTab('viz');
       activatePolicy(idx);
     } catch (e) {
@@ -1497,26 +1499,48 @@ const App = (() => {
     }
   }
 
-  function loadPolicyIntoEditor(policyId, xmlContent) {
-    editorState.policyId    = policyId;
-    editorState.originalXml = xmlContent; // always the clean baseline
-    editorState.mode        = 'edit';
-    const savedDirty        = _dirtyEdits.get(policyId);
-    editorState.isDirty     = !!savedDirty;
+  // Lädt die aktive Policy in den Editor und zeigt ihn an
+  function loadActiveIntoEditor() {
+    _flushEditor();
+    editorState.policyId = null;
     switchContentTab('xml-editor');
-    const contentToLoad = savedDirty || xmlContent;
-    setTimeout(() => {
-      _searchClear();
-      const clr = document.getElementById('editor-search-clear');
-      if (clr) clr.style.display = 'none';
-      editorSetValue(contentToLoad);
-      updateDirtyIndicator();
-      validateXmlInline(contentToLoad);
-      editor && editor.refresh();
-      // Re-apply active search query to new content
-      const inp = document.getElementById('editor-search-input');
-      if (inp && inp.value) _searchRun(inp.value);
-    }, 0);
+  }
+
+  function _showInEditor(policy) {
+    const content = _dirtyEdits.get(policy.filename) ?? policy.rawXml;
+    editorState.policyId    = policy.filename;
+    editorState.originalXml = policy.originalXml; // always the clean baseline
+    editorState.mode        = 'edit';
+    editorState.isDirty     = content !== policy.originalXml;
+    _searchClear();
+    hideEditorError();
+    cancelReset(); // Eine offene Rückfrage bezog sich auf das vorherige Dokument
+    editorSetValue(content);
+    updateDirtyIndicator();
+    validateXmlInline(content);
+    // Re-apply active search query to new content
+    const inp = document.getElementById('editor-search-input');
+    if (inp && inp.value) _searchRun(inp.value);
+  }
+
+  // Merkt sich den Editorinhalt vor einem Wechsel, ohne auf den verzögerten change-Handler zu warten
+  function _flushEditor() {
+    if (!editor || !editorState.policyId) return;
+    const current = editorGetValue();
+    if (current !== editorState.originalXml) _dirtyEdits.set(editorState.policyId, current);
+    else                                     _dirtyEdits.delete(editorState.policyId);
+  }
+
+  // Leert den Editor, wenn sein Dokument nicht mehr geladen ist
+  function _resetEditor() {
+    editorState.policyId    = null;
+    editorState.originalXml = '';
+    editorState.isDirty     = false;
+    editorSetValue('');
+    updateDirtyIndicator();
+    validateXmlInline('');
+    hideEditorError();
+    cancelReset();
   }
 
   // beforeunload guard
@@ -1648,7 +1672,7 @@ const App = (() => {
     openImportModal, closeImportModal, switchImportTab,
     importDragOver, importDragLeave, importDrop, importFromFiles, importFromPaste,
     switchContentTab, handleEditorUpdate, handleBeautify, handleDownload,
-    handleReset, confirmReset, cancelReset, loadPolicyIntoEditor,
+    handleReset, confirmReset, cancelReset,
     handlePolicyEdit, handlePolicyEditInCreator, handlePolicyDelete, confirmPolicyDelete, cancelPolicyDelete,
     restoreMappingsOnStartup, clearAllMappings,
     toggleValidationPanel, fixPolicyInEditor,
@@ -1672,7 +1696,7 @@ const CLICK_ACTIONS = {
     'openImportModal', 'closeImportModal', 'switchImportTab', 'importFromPaste', 'switchContentTab',
     'handleEditorUpdate', 'handleBeautify', 'handleDownload', 'handleReset', 'confirmReset', 'cancelReset',
     'openKbSection', 'openEnfPanel', 'closeEnfPanel', 'fixPolicyInEditor', 'toggleValidationPanel',
-    'clearSearch', 'setFilter',
+    'clearSearch', 'setFilter', 'clearAllMappings',
   ].map(name => [name, arg => App[name](arg)])),
   // Funktionen von App mit dem Index einer Policy
   ...Object.fromEntries([

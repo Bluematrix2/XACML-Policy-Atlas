@@ -237,7 +237,8 @@ const XACMLParser = (() => {
     if (!condEl) return null;
     // Ältere Schreibweise: Die Funktion steht direkt an <Condition FunctionId="...">
     if (condEl.hasAttribute('FunctionId')) return parseApply(condEl);
-    return condEl.children.length > 0 ? parseExpression(condEl.children[0]) : null;
+    // Eine Condition hat genau einen Ausdruck. Alles andere darf nicht wie „keine Bedingung" aussehen.
+    return condEl.children.length === 1 ? parseExpression(condEl.children[0]) : { nodeType: 'Unsupported', name: 'Condition' };
   }
 
   function parseRule(ruleEl) {
@@ -270,11 +271,20 @@ const XACMLParser = (() => {
     return result;
   }
 
-  // Zählt Elemente, die im Ergebnis fehlen: { Elementname: Anzahl }
+  // Zählt Elemente, die im Ergebnis fehlen oder dort mehr bedeuten als in der Policy: { Elementname: Anzahl }
   function countNotRepresented(root) {
-    const counts = {};
-    for (const el of root.getElementsByTagNameNS(root.namespaceURI, '*')) {
-      if (NOT_REPRESENTED.has(el.localName)) counts[el.localName] = (counts[el.localName] || 0) + 1;
+    const counts = Object.create(null);
+    const count  = name => { counts[name] = (counts[name] || 0) + 1; };
+    for (const el of root.getElementsByTagName('*')) {
+      // Der Parser vergleicht nur Elementnamen. Elemente eines anderen Namespace gehören nicht zu XACML.
+      if (el.namespaceURI !== root.namespaceURI) {
+        if (!el.closest('AttributeValue')) count(`{${el.namespaceURI || ''}}${el.localName}`);
+      } else if (NOT_REPRESENTED.has(el.localName)) {
+        count(el.localName);
+      } else if ((el.localName === 'Target' || el.localName === 'Condition')
+          && childByName(el.parentElement, el.localName) !== el) {
+        count(`${el.localName}[2]`); // Ausgewertet wird nur das erste
+      }
     }
     return counts;
   }

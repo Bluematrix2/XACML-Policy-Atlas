@@ -13,7 +13,7 @@ import {
   condCatToKey    as _condCatToKey,
 } from './constants.js';
 import { checkFile, MAX_JSON_SIZE, ALLOWED_JSON_EXT } from './files.js';
-import { DECISIONS, isPlainObject, toText, activeConditions, conditionFunction, shortName } from './policy-model.js';
+import { DECISIONS, isPlainObject, toText, conditionFunction, shortName } from './policy-model.js';
 import { REQUEST_CATEGORIES, emptyRequest, addAttribute, evaluatePolicy } from './evaluator.js';
 
 const SIM_HIST_KEY  = 'xacml-sim-history';
@@ -60,6 +60,14 @@ const RegexRunner = (() => {
   return { test };
 })();
 
+// Standardfelder des Formulars: [Feld, Feld der AttributeId, Kategorie, AttributeId ohne Auswahl]
+const MAIN_FIELDS = [
+  ['role',      'roleAttrId',      'subject',  'urn:oasis:names:tc:xacml:2.0:subject:role'],
+  ['subjectId', 'subjectIdAttrId', 'subject',  'urn:oasis:names:tc:xacml:1.0:subject:subject-id'],
+  ['action',    'actionAttrId',    'action',   'urn:oasis:names:tc:xacml:1.0:action:action-id'],
+  ['resource',  'resourceAttrId',  'resource', 'urn:oasis:names:tc:xacml:1.0:resource:resource-id'],
+];
+
 // ── Prüfung importierter und gespeicherter Testfälle ────────────────────
 // Übernimmt nur bekannte Felder mit bekannten Typen. Wirft bei unzulässigen Daten.
 function sanitizeFormState(s) {
@@ -73,8 +81,11 @@ function sanitizeFormState(s) {
     });
   };
   const out = {};
-  for (const key of ['roleAttrId', 'role', 'subjectIdAttrId', 'subjectId', 'actionAttrId', 'action', 'resourceAttrId', 'resource']) {
-    out[key] = toText(s[key]);
+  for (const [field, attrField, cat] of MAIN_FIELDS) {
+    out[field]     = toText(s[field]);
+    out[attrField] = toText(s[attrField]);
+    // Das Formular kann nur die Attribute der Auswahlliste anzeigen
+    if (out[attrField] && !SIM_ATTR_ID_OPTIONS[cat].some(o => o.value === out[attrField])) throw new Error('Invalid attribute id');
   }
   out.extraAttrs     = attrs(s.extraAttrs);
   out.conditionAttrs = attrs(s.conditionAttrs);
@@ -98,7 +109,6 @@ function sanitizeTest(t) {
     id: toText(t.id), name: toText(t.name),
     ...sanitizeRequest(t),
     expectedDecision: t.expectedDecision,
-    lastRun: null, // Ein mitgeliefertes Ergebnis wurde hier nie berechnet
   };
 }
 
@@ -123,6 +133,10 @@ const PolicySimulator = (() => {
   let _mode            = 'simple'; // Eingabemodus: 'simple' (Formular) | 'xml' (XACML Request XML)
   let _panel           = 'evaluate'; // Aktives Tab: 'evaluate' | 'history' | 'tests'
   let _result          = null;   // Letztes Evaluierungsergebnis { decision, ruleTraces, … }
+  let _resultPolicy    = null;   // _policyKey() zu _result
+  // Ergebnisse von „Alle ausführen": Testfall → { decision, passed, notices, error }
+  let _testRun         = { policy: null, results: new Map() };
+  let _testRunCount    = 0;      // Laufende Nummer, damit nur der neueste Durchlauf angezeigt wird
   let _formState       = {
     // Einfacher Modus: Standard-Felder für typische XACML-Anfragen
     roleAttrId:      'urn:oasis:names:tc:xacml:2.0:subject:role',
@@ -155,40 +169,56 @@ const PolicySimulator = (() => {
     try { sessionStorage.setItem(SIM_HIST_KEY, JSON.stringify(_history.slice(0, MAX_HISTORY))); } catch { /* ignore */ }
   }
   function _loadTests() {
-    return loadList(SIM_TESTS_KEY, t => {
-      const test = sanitizeTest(t);
-      if (isPlainObject(t.lastRun) && DECISIONS.includes(t.lastRun.decision)) {
-        test.lastRun = {
-          decision: t.lastRun.decision,
-          passed:   t.lastRun.decision === test.expectedDecision,
-          ts:       toText(t.lastRun.ts),
-        };
-      }
-      return test;
-    });
+    return loadList(SIM_TESTS_KEY, sanitizeTest);
   }
   function _saveTests() {
     try { sessionStorage.setItem(SIM_TESTS_KEY, JSON.stringify(_tests)); } catch { /* ignore */ }
   }
 
+  // ── Bezug der Ergebnisse zur Policy ───────────────────────────────────
+
+  // Inhalt der aktuellen Policy oder null. Ein Ergebnis gilt nur für den Inhalt, mit dem es berechnet wurde.
+  function _policyKey() {
+    const policy = _getPolicy ? _getPolicy() : null;
+    return policy ? JSON.stringify(policy) : null;
+  }
+
+  function _currentResult() {
+    return _result && _resultPolicy === _policyKey() ? _result : null;
+  }
+
   // ── Request builders ──────────────────────────────────────────────────
+
+  // Attribute aller Bedingungen der Policy: „cat::attrId" → { cat, attrId, functionId, arg2Value }
+  function _conditionAttributes(policy) {
+    const attributes = new Map();
+    for (const c of policy.rules.flatMap(rule => rule.conditions)) {
+      const cat = _condCatToKey(c.arg1Cat);
+      const key = `${cat}::${c.arg1AttrId}`;
+      if (!cat || !c.arg1AttrId || attributes.has(key)) continue;
+      attributes.set(key, { cat, attrId: c.arg1AttrId, functionId: conditionFunction(c), arg2Value: c.arg2Value });
+    }
+    return attributes;
+  }
 
   // Erstellt das Request-Objekt aus dem Formular-State.
   // Kombiniert Standard-Felder (Rolle, SubjectId, Aktion, Ressource),
   // Zusatz-Attribute und automatisch erkannte Condition-Attribute.
-  function _buildRequestFromForm(formState = _formState) {
+  function _buildRequestFromForm(formState, policy) {
     const req = emptyRequest();
     const main = [
-      ['subject',  formState.roleAttrId      || 'urn:oasis:names:tc:xacml:2.0:subject:role',         formState.role],
-      ['subject',  formState.subjectIdAttrId || 'urn:oasis:names:tc:xacml:1.0:subject:subject-id',   formState.subjectId],
-      ['action',   formState.actionAttrId    || 'urn:oasis:names:tc:xacml:1.0:action:action-id',     formState.action],
-      ['resource', formState.resourceAttrId  || 'urn:oasis:names:tc:xacml:1.0:resource:resource-id', formState.resource],
+      ...MAIN_FIELDS.map(([field, attrField, cat, attrId]) => [cat, formState[attrField] || attrId, formState[field]]),
       ...(formState.extraAttrs || []).map(a => [a.cat || 'subject', a.attrId, a.value]),
     ];
     for (const [cat, attrId, value] of main) if (value) addAttribute(req, cat, attrId, value);
-    // Ein Wert für eine Bedingung ersetzt die Angabe aus den Standardfeldern
+    // Ein Wert für eine Bedingung ersetzt die Angabe aus den Standardfeldern. Werte zu Attributen, die in
+    // keiner Bedingung der Policy vorkommen, zeigt das Formular nicht an, deshalb zählen sie auch nicht.
+    const inPolicy = _conditionAttributes(policy);
     for (const { cat, attrId, value } of (formState.conditionAttrs || [])) {
-      if (attrId && value && REQUEST_CATEGORIES.includes(cat)) req[cat][attrId] = [value];
+      if (value && inPolicy.has(`${cat}::${attrId}`)) {
+        delete req[cat][attrId];
+        addAttribute(req, cat, attrId, value);
+      }
     }
     return req;
   }
@@ -281,12 +311,18 @@ const PolicySimulator = (() => {
       try {
         const imported = JSON.parse(e.target.result);
         if (!Array.isArray(imported)) throw new Error('Not an array');
-        // Erst alles prüfen, dann übernehmen. Merge: avoid duplicates by id
-        const existingIds = new Set(_tests.map(t => t.id));
-        const added = [];
+        // Erst alles prüfen, dann übernehmen. Übersprungen werden nur Testfälle, die es genau so schon gibt.
+        // Dieselbe ID mit anderem Inhalt ist ein anderer Testfall und erhält eine neue ID.
+        const contentOf = t => JSON.stringify({ ...sanitizeTest(t), id: '' });
+        const contents  = new Set(_tests.map(contentOf));
+        const usedIds   = new Set(_tests.map(t => t.id));
+        const added     = [];
         for (const t of imported.map(sanitizeTest)) {
-          if (existingIds.has(t.id)) continue;
-          existingIds.add(t.id);
+          if (contents.has(contentOf(t))) continue;
+          contents.add(contentOf(t));
+          const id = t.id;
+          for (let n = 2; usedIds.has(t.id); n++) t.id = `${id}-${n}`;
+          usedIds.add(t.id);
           added.push(t);
         }
         if (_tests.length + added.length > MAX_TESTS) throw new Error('Too many test cases');
@@ -302,21 +338,23 @@ const PolicySimulator = (() => {
   }
 
   async function _runAllTests() {
-    const policy = _getPolicy ? _getPolicy() : null;
-    if (!policy) return;
-    let changed = false;
-    for (const test of [..._tests]) {
-      let request;
-      if (test.mode === 'simple' && test.formState) {
-        request = _buildRequestFromForm(test.formState);
-      } else if (test.mode === 'xml' && test.xmlInput) {
-        request = _parseXmlRequest(test.xmlInput);
-      } else continue;
-      const r         = await evaluatePolicy(policy, request, RegexRunner.test);
-      test.lastRun    = { decision: r.decision, passed: r.decision === test.expectedDecision, ts: new Date().toISOString() };
-      changed         = true;
+    const policyKey = _policyKey();
+    const run       = ++_testRunCount;
+    const results   = new Map();
+    if (policyKey !== null) {
+      const policy = JSON.parse(policyKey); // Eingaben während des Durchlaufs ändern das Original
+      for (const test of [..._tests]) {
+        const request = test.mode === 'xml' ? _parseXmlRequest(test.xmlInput) : _buildRequestFromForm(test.formState, policy);
+        if (request.error) {
+          results.set(test, { decision: null, passed: false, notices: [], error: request.error });
+          continue;
+        }
+        const { decision, notices } = await evaluatePolicy(policy, request, RegexRunner.test);
+        results.set(test, { decision, passed: decision === test.expectedDecision, notices, error: null });
+      }
+      if (run !== _testRunCount) return;
     }
-    if (changed) _saveTests();
+    _testRun = { policy: policyKey, results };
     // Re-render tests panel
     const content = document.getElementById('sim-content');
     if (content && _panel === 'tests') content.innerHTML = _renderTestsHtml();
@@ -329,15 +367,16 @@ const PolicySimulator = (() => {
     const errEl = document.getElementById('sim-error');
     if (errEl) errEl.style.display = 'none';
 
-    const policy = _getPolicy ? _getPolicy() : null;
-    if (!policy || !policy.rules) {
+    const policyKey = _policyKey();
+    if (policyKey === null) {
       if (errEl) { errEl.textContent = I18n.t('sim.err.noPolicy'); errEl.style.display = ''; }
       return;
     }
 
+    const policy = JSON.parse(policyKey); // Eingaben während der Auswertung ändern das Original
     let request;
     if (_mode === 'simple') {
-      request = _buildRequestFromForm();
+      request = _buildRequestFromForm(_formState, policy);
     } else {
       const ta = document.getElementById('sim-xml-input');
       if (ta) _xmlInput = ta.value.trim();
@@ -351,12 +390,13 @@ const PolicySimulator = (() => {
     const run    = ++_simRun;
     const result = await evaluatePolicy(policy, request, RegexRunner.test);
     if (run !== _simRun) return; // Inzwischen wurde eine neuere Simulation gestartet
-    _result = result;
+    _result       = result;
+    _resultPolicy = policyKey;
     _addToHistory(request, _result);
 
     // Apply trace to node canvas
     const ne = _getNodeEditor ? _getNodeEditor() : null;
-    if (ne && ne.setTraceResult) ne.setTraceResult(_result);
+    if (ne && ne.setTraceResult) ne.setTraceResult(_currentResult());
 
     _renderResult();
   }
@@ -464,18 +504,7 @@ const PolicySimulator = (() => {
     const policy = _getPolicy ? _getPolicy() : null;
     if (!policy) return '';
 
-    // Collect unique condition attributes from all rules
-    const seen = new Map(); // "cat::attrId" → { cat, attrId, functionId, arg2Value }
-    for (const rule of (policy.rules || [])) {
-      for (const c of activeConditions(rule)) {
-        if (!c.arg1AttrId) continue;
-        const cat = _condCatToKey(c.arg1Cat);
-        const key = `${cat}::${c.arg1AttrId}`;
-        if (!seen.has(key)) {
-          seen.set(key, { cat, attrId: c.arg1AttrId, functionId: conditionFunction(c), arg2Value: c.arg2Value });
-        }
-      }
-    }
+    const seen = _conditionAttributes(policy);
     if (seen.size === 0) return '';
 
     const rows = [...seen.values()].map(c => {
@@ -506,6 +535,7 @@ const PolicySimulator = (() => {
   }
 
   function _renderEvaluateHtml() {
+    const result = _currentResult();
     const editBanner = _editingTestIdx >= 0
       ? `<div class="sim-editing-banner">
            &#x270F; ${esc(I18n.t('sim.edit.banner', { name: _tests[_editingTestIdx]?.name || '' }))}
@@ -531,7 +561,7 @@ const PolicySimulator = (() => {
           </div>
         </div>
         <div class="sim-result-section" id="sim-result-section">
-          ${_result ? _renderResultHtml(_result) : `<div class="sim-result-placeholder">${esc(I18n.t('sim.result.placeholder'))}</div>`}
+          ${result ? _renderResultHtml(result) : `<div class="sim-result-placeholder">${esc(I18n.t('sim.result.placeholder'))}</div>`}
         </div>
       </div>`;
   }
@@ -635,13 +665,18 @@ const PolicySimulator = (() => {
       </div>`;
   }
 
+  function _noticesHtml(notices) {
+    if (notices.length === 0) return '';
+    const items = notices.map(n => `<li>${esc(I18n.t(n.key, n.params))}</li>`).join('');
+    return `<div class="policy-notice">${esc(I18n.t('sim.notice.title'))}<ul>${items}</ul></div>`;
+  }
+
   function _renderResultHtml(result) {
     const { decision, combiningAlg, policyTarget, ruleTraces, notices } = result;
     const decisionKey = `sim.decision.${decision.toLowerCase()}`;
     const cls         = decision === 'Permit' ? 'permit' : decision === 'Deny' ? 'deny' : decision === 'NotApplicable' ? 'na' : 'indet';
     const icon        = cls === 'permit' ? '&#x2705;' : cls === 'deny' ? '&#x274C;' : cls === 'na' ? '&#x26AA;' : '&#x26A0;&#xFE0F;';
     const algShort    = shortName(combiningAlg);
-    const noticeHtml  = notices.map(n => `<li>${esc(I18n.t(n.key, n.params))}</li>`).join('');
     const traceRows   = (ruleTraces || []).map(_renderRuleTraceHtml).join('');
 
     return `
@@ -650,7 +685,7 @@ const PolicySimulator = (() => {
           <span class="sim-result-icon">${icon}</span>
           <span class="sim-result-label">${esc(I18n.t(decisionKey))}</span>
         </div>
-        ${noticeHtml ? `<div class="policy-notice">${esc(I18n.t('sim.notice.title'))}<ul>${noticeHtml}</ul></div>` : ''}
+        ${_noticesHtml(notices)}
         <div class="sim-trace">
           <div class="sim-trace-header">
             <span class="sim-trace-title">${esc(I18n.t('sim.trace.title'))}</span>
@@ -784,10 +819,13 @@ const PolicySimulator = (() => {
   }
 
   function _renderTestsHtml() {
+    const policyKey = _policyKey();
+    const results   = policyKey !== null && _testRun.policy === policyKey ? _testRun.results : new Map();
     const rows = _tests.map((test, i) => {
-      const lr        = test.lastRun;
-      const passIcon  = lr ? (lr.passed ? '&#x2705;' : '&#x274C;') : '–';
-      const statusCls = lr ? (lr.passed ? 'pass' : 'fail') : 'pending';
+      const lr        = results.get(test);
+      // Mit Hinweisen ist das Ergebnis nicht gesichert und erhält kein Häkchen
+      const statusCls = !lr ? 'pending' : !lr.passed ? 'fail' : lr.notices.length ? 'warn' : 'pass';
+      const passIcon  = { pending: '–', fail: '&#x274C;', warn: '&#x26A0;&#xFE0F;', pass: '&#x2705;' }[statusCls];
       const expKey    = `sim.decision.${(test.expectedDecision || 'permit').toLowerCase()}`;
       return `
         <div class="sim-test-item">
@@ -796,7 +834,9 @@ const PolicySimulator = (() => {
             <div class="sim-test-info">
               <span class="sim-test-name">${esc(test.name)}</span>
               <span class="sim-test-expected">&#x2192; ${esc(I18n.t(expKey))}</span>
-              ${lr ? `<span class="sim-test-actual sim-test-actual--${lr.passed?'pass':'fail'}">got: <code>${esc(lr.decision)}</code></span>` : ''}
+              ${lr ? `<span class="sim-test-actual sim-test-actual--${lr.passed?'pass':'fail'}">${lr.error
+                ? esc(`${I18n.t('sim.err.xmlParse')}: ${lr.error}`) : `got: <code>${esc(lr.decision)}</code>`}</span>` : ''}
+              ${lr ? _noticesHtml(lr.notices) : ''}
             </div>
             <div class="sim-test-btns">
               <button class="sim-test-edit" data-testedit="${i}" title="${esc(I18n.t('sim.tests.edit'))}">&#x270F;</button>
@@ -817,6 +857,7 @@ const PolicySimulator = (() => {
             <input type="file" id="sim-tests-import-file" accept=".json" style="display:none">
           </div>
         </div>
+        ${policyKey === null ? `<div class="policy-notice">${esc(I18n.t('sim.err.noPolicy'))}</div>` : ''}
         ${_tests.length === 0
           ? `<div class="sim-empty-state">${esc(I18n.t('sim.tests.empty'))}</div>`
           : `<div class="sim-tests-list">${rows}</div>`}
@@ -826,8 +867,9 @@ const PolicySimulator = (() => {
   function _renderResult() {
     const el = document.getElementById('sim-result-section');
     if (!el) return;
-    el.innerHTML = _result
-      ? _renderResultHtml(_result)
+    const result = _currentResult();
+    el.innerHTML = result
+      ? _renderResultHtml(result)
       : `<div class="sim-result-placeholder">${esc(I18n.t('sim.result.placeholder'))}</div>`;
   }
 
@@ -947,7 +989,8 @@ const PolicySimulator = (() => {
     if (delBtn) {
       const idx = parseInt(delBtn.dataset.testdel, 10);
       if (!isNaN(idx)) {
-        if (_editingTestIdx === idx) _editingTestIdx = -1;
+        if (_editingTestIdx === idx)    _editingTestIdx = -1;
+        else if (_editingTestIdx > idx) _editingTestIdx--;
         _tests.splice(idx, 1);
         _saveTests();
         _render();
@@ -1042,15 +1085,18 @@ const PolicySimulator = (() => {
       // Update existing test case
       const existing = _tests[_editingTestIdx];
       if (!existing) return;
-      const defaultExpected = _result?.decision || existing.expectedDecision || 'Permit';
+      const defaultExpected = _currentResult()?.decision || existing.expectedDecision || 'Permit';
       const expectedRaw = window.prompt(I18n.t('sim.saveTest.expectedPrompt'), defaultExpected);
       if (expectedRaw === null) return;
       const expected = validDecisions.includes(expectedRaw) ? expectedRaw : existing.expectedDecision;
-      existing.mode             = _mode;
-      existing.formState        = _captureFormState();
-      existing.xmlInput         = _mode === 'xml' ? _xmlInput : null;
-      existing.expectedDecision = expected;
-      existing.lastRun          = null; // reset last run since request changed
+      // Als neues Objekt, damit ein Ergebnis des alten Requests nicht mehr dazugehört
+      _tests[_editingTestIdx] = {
+        ...existing,
+        mode:             _mode,
+        formState:        _captureFormState(),
+        xmlInput:         _mode === 'xml' ? _xmlInput : null,
+        expectedDecision: expected,
+      };
       _saveTests();
       _editingTestIdx = -1;
       _panel = 'tests';
@@ -1061,7 +1107,7 @@ const PolicySimulator = (() => {
     // Create new test case
     const name = window.prompt(I18n.t('sim.saveTest.namePrompt'), `Test ${_tests.length + 1}`);
     if (!name) return;
-    const defaultExpected = _result?.decision || 'Permit';
+    const defaultExpected = _currentResult()?.decision || 'Permit';
     const expectedRaw = window.prompt(I18n.t('sim.saveTest.expectedPrompt'), defaultExpected);
     if (expectedRaw === null) return;
     const expected = validDecisions.includes(expectedRaw) ? expectedRaw : 'Permit';
@@ -1072,7 +1118,6 @@ const PolicySimulator = (() => {
       formState:        _captureFormState(),
       xmlInput:         _mode === 'xml' ? _xmlInput : null,
       expectedDecision: expected,
-      lastRun:          null,
     });
     _saveTests();
     _panel = 'tests';
@@ -1092,10 +1137,8 @@ const PolicySimulator = (() => {
       _i18nRegistered = true;
     }
     // Re-apply trace to node canvas if result exists (user switched tabs and back)
-    if (_result) {
-      const ne = _getNodeEditor ? _getNodeEditor() : null;
-      if (ne && ne.setTraceResult) ne.setTraceResult(_result);
-    }
+    const ne = _getNodeEditor ? _getNodeEditor() : null;
+    if (ne && ne.setTraceResult) ne.setTraceResult(_currentResult());
   }
 
   function refresh() {
@@ -1103,13 +1146,7 @@ const PolicySimulator = (() => {
     _render();
   }
 
-  function clearTrace() {
-    _result = null;
-    const ne = _getNodeEditor ? _getNodeEditor() : null;
-    if (ne && ne.setTraceResult) ne.setTraceResult(null);
-  }
-
-  return { init, refresh, clearTrace };
+  return { init, refresh };
 
 })();
 
