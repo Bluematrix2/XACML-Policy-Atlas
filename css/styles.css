@@ -711,6 +711,27 @@ a.chip.fhir-chip:hover {
   margin-top: var(--sp-2);
 }
 
+/* Hinweis auf nicht ausgewertete Teile einer Policy */
+.policy-notice {
+  background: var(--deny-bg);
+  border: 1px solid var(--deny-border);
+  border-radius: var(--radius);
+  padding: 8px 11px;
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+  margin: var(--sp-2) 0;
+  overflow-wrap: anywhere;
+}
+.ne-node .policy-notice {
+  max-height: 100px;
+  overflow: auto;
+  font-size: 0.6875rem;
+}
+.chip-cat {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
 /* ── Search & Filter bar ── */
 .search-bar {
   display: flex;

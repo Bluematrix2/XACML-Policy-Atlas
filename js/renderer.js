@@ -4,7 +4,7 @@
 //  TREE RENDERER
 // ================================================================
 
-import { esc, safeColor, isLightColor, lastSegment } from './parser.js';
+import { esc, safeColor, isLightColor, lastSegment, collectRules } from './parser.js';
 import { LabelMapper, EnforcementMapper } from './mappers.js';
 import { I18n } from './i18n.js';
 
@@ -17,6 +17,11 @@ const TreeRenderer = (() => {
   // Link zur FHIR-Spezifikation. Der Ressourcentyp stammt aus der Policy.
   function fhirSpecUrl(type) {
     return `https://hl7.org/fhir/${esc(encodeURIComponent(type.toLowerCase()))}.html`;
+  }
+
+  // Instance Identifier in der HL7-Schreibweise root^extension
+  function iiLabel({ root, extension }) {
+    return extension ? `${root}^${extension}` : root;
   }
 
   // ── Logic chips ──
@@ -65,7 +70,7 @@ const TreeRenderer = (() => {
   // Priorisierung: CV → II → FHIR-Ressourcentyp (mit Link) → Label-Mapping → Fallback.
   // attrHint wird als Tooltip-Zeile über den eigentlichen Wert gesetzt.
   function valueChip(matchValue, attributeId, attrHint) {
-    const { dataType, value, code, codeSystem, root, isWildcard } = matchValue;
+    const { dataType, value, code, codeSystem, isWildcard } = matchValue;
     const isFhir = attributeId === FHIR_ATTR_ID;
 
     if (dataType === 'CV') {
@@ -84,7 +89,7 @@ const TreeRenderer = (() => {
              + `<span class="star">&#x2B50;</span>${esc(I18n.t('renderer.wildcard.label'))}`
              + `<span class="tooltip">${wParts.join('<br>')}</span></span>`;
       }
-      return chipHtml(root || 'II', '', root, '#795548', null, attrHint);
+      return chipHtml(iiLabel(matchValue) || 'II', '', iiLabel(matchValue), '#795548', null, attrHint);
     }
 
     // string / anyURI
@@ -126,12 +131,12 @@ const TreeRenderer = (() => {
 
   // Returns plain text label for a matchValue (for summary box)
   function getValueLabel(matchValue) {
-    const { dataType, value, code, codeSystem, root } = matchValue;
+    const { dataType, value, code, codeSystem } = matchValue;
     if (dataType === 'CV') {
       const e = LabelMapper.lookupCV(code, codeSystem);
       return e ? e.label : code;
     }
-    if (dataType === 'II') return root || 'II';
+    if (dataType === 'II') return iiLabel(matchValue) || 'II';
     const v = (value || '').trim();
     const e = LabelMapper.lookup(v);
     return e ? e.label : lastSegment(v);
@@ -141,7 +146,7 @@ const TreeRenderer = (() => {
   // Jede Gruppe = eine Zeile von Matches (UND-verknüpft).
   // Mehrere Gruppen werden mit ODER verknüpft (AnyOf/AllOf in XACML).
 
-  function renderMatchGroups(groups, groupLabel, showRawValue = false) {
+  function renderMatchGroups(groups, groupLabel, showRawValue = false, showCategory = false) {
     if (!groups || groups.length === 0) return '';
 
     const groupsHtml = groups.map(group => {
@@ -163,7 +168,9 @@ const TreeRenderer = (() => {
             hint = rawLine + (hint ? '<br>' + hint : '');
           }
         }
-        return valueChip(match.value, attrId, hint);
+        const cat = showCategory
+          ? `<span class="chip-cat">${esc(categoryLabel(match.cat))}</span> ` : '';
+        return cat + valueChip(match.value, attrId, hint);
       });
 
       return parts.join(undChip());
@@ -211,9 +218,11 @@ const TreeRenderer = (() => {
       }
       case 'Value': {
         if (node.dataType === 'CV')  return `<span class="cond-val">${esc(node.code)}@${esc(node.codeSystem)}</span>`;
-        if (node.dataType === 'II')  return `<span class="cond-val">${node.isWildcard ? '*' : esc(node.root)}</span>`;
+        if (node.dataType === 'II')  return `<span class="cond-val">${esc(iiLabel(node))}</span>`;
         return `<span class="cond-val">${esc((node.value || '').trim())}</span>`;
       }
+      case 'Unsupported':
+        return `<span class="cond-not">${esc(I18n.t('renderer.cond.unsupported', { name: node.name }))}</span>`;
       default: return '';
     }
   }
@@ -264,7 +273,7 @@ const TreeRenderer = (() => {
                      + negHint
                      + `</div>`;
 
-    const condHtml = condApply(cond);
+    const condHtml = condNode(cond);
 
     return `<div class="match-group">`
          + `<div class="mg-label">${esc(I18n.t('renderer.condition'))}</div>`
@@ -274,14 +283,43 @@ const TreeRenderer = (() => {
 
   // ── Target ──
 
+  const CATEGORY_LABEL_KEY = {
+    subject:     'renderer.who',
+    resource:    'renderer.resources',
+    action:      'renderer.action',
+    environment: 'renderer.environment',
+  };
+
+  function categoryLabel(cat) {
+    return I18n.t(CATEGORY_LABEL_KEY[cat] || 'renderer.otherCategory');
+  }
+
+  const hasTargetContent = target => !!target && target.anyOf.some(groups => groups.some(g => g.length > 0));
+
+  // Jeder Block muss zutreffen (UND). Enthält ein Block mehrere Gruppen aus verschiedenen
+  // Kategorien, lässt er sich nicht nach Kategorien trennen und wird als Kombination gezeigt.
   function renderTarget(target) {
     if (!target) return '';
-    const { subjects = [], resources = [], actions = [] } = target;
-    let html = '';
-    if (subjects.length)  html += renderMatchGroups(subjects,  esc(I18n.t('renderer.who')));
-    if (resources.length) html += renderMatchGroups(resources, esc(I18n.t('renderer.resources')));
-    if (actions.length)   html += renderMatchGroups(actions,   esc(I18n.t('renderer.action')), true);
-    return html;
+    return target.anyOf.map(groups => {
+      const cats = [...new Set(groups.flat().map(m => m.cat))];
+      if (cats.length <= 1) {
+        return renderMatchGroups(groups, esc(categoryLabel(cats[0])), cats[0] === 'action');
+      }
+      if (groups.length === 1) {
+        return cats.map(cat =>
+          renderMatchGroups([groups[0].filter(m => m.cat === cat)], esc(categoryLabel(cat)), cat === 'action')
+        ).join('');
+      }
+      return renderMatchGroups(groups, esc(I18n.t('renderer.combined')), true, true);
+    }).join('');
+  }
+
+  // Hinweis auf Teile der Policy, die diese Ansicht nicht auswertet
+  function renderNotRepresented(policy) {
+    const entries = Object.entries(policy.notRepresented || {});
+    if (entries.length === 0) return '';
+    const list = entries.map(([name, n]) => `${name} (${n})`).join(', ');
+    return `<div class="policy-notice" role="note">${esc(I18n.t('renderer.notRepresented', { list }))}</div>`;
   }
 
   // ── Algorithm chip ──
@@ -302,7 +340,7 @@ const TreeRenderer = (() => {
   // FHIR-Ressourcentypen mit Zugriffsmodus sowie Enforcement-Zähler.
   function renderSummaryBox(policy) {
     // Bei PolicySet: Regeln aus allen Kind-Policies zusammenführen
-    const allRules    = policy.policies ? policy.policies.flatMap(p => p.rules) : policy.rules;
+    const allRules    = collectRules(policy);
     const permitCount = allRules.filter(r => r.effect !== 'Deny').length;
     const denyCount   = allRules.filter(r => r.effect === 'Deny').length;
 
@@ -459,12 +497,18 @@ const TreeRenderer = (() => {
          + `</div>`;
   }
 
+  function policySetBadge() {
+    return `<span style="font-size:10px;color:#7b1fa2;border:1px solid #ce93d8;border-radius:3px;padding:1px 5px;font-weight:700">PolicySet</span>`;
+  }
+
   // ── Sub-policy section (child <Policy> inside a <PolicySet>) ──
 
   function renderSubPolicy(subPolicy, index) {
     const shortId = subPolicy.policyId ? subPolicy.policyId.split(':').pop() : `Policy ${index + 1}`;
-    const pCount  = subPolicy.rules.filter(r => r.effect !== 'Deny').length;
-    const dCount  = subPolicy.rules.filter(r => r.effect === 'Deny').length;
+    const isSet   = subPolicy.rootElement === 'PolicySet';
+    const rules   = collectRules(subPolicy);
+    const pCount  = rules.filter(r => r.effect !== 'Deny').length;
+    const dCount  = rules.filter(r => r.effect === 'Deny').length;
 
     let html = `<div class="sub-policy">`;
     html += `<div class="sub-policy-hdr">`;
@@ -474,19 +518,17 @@ const TreeRenderer = (() => {
     if (subPolicy.description) html += `<span class="sub-policy-desc">${esc(subPolicy.description)}</span>`;
     html += `</div>`;
     html += `<div class="sub-policy-badges">`;
+    if (isSet) html += policySetBadge();
     html += renderAlgo(subPolicy.algorithm);
     html += `<span style="color:#2e7d32;font-size:12px;font-weight:700">&#x2705;&nbsp;${pCount}P</span>`;
     html += `<span style="color:#c62828;font-size:12px;font-weight:700">&#x274C;&nbsp;${dCount}D</span>`;
     html += `</div>`;
     html += `</div>`;
 
-    if (subPolicy.target) {
-      const t = subPolicy.target;
-      const hasContent = (t.subjects || []).length + (t.resources || []).length + (t.actions || []).length > 0;
-      if (hasContent) html += renderTarget(subPolicy.target);
-    }
+    if (hasTargetContent(subPolicy.target)) html += renderTarget(subPolicy.target);
 
-    subPolicy.rules.forEach((rule, i) => { html += renderRule(rule, i); });
+    if (isSet) subPolicy.policies.forEach((sp, i) => { html += renderSubPolicy(sp, i); });
+    else       subPolicy.rules.forEach((rule, i) => { html += renderRule(rule, i); });
     html += `</div>`;
     return html;
   }
@@ -494,7 +536,7 @@ const TreeRenderer = (() => {
   // ── Full policy (accordion wrapper) ──
 
   function render(policy) {
-    const allRules    = policy.policies ? policy.policies.flatMap(p => p.rules) : policy.rules;
+    const allRules    = collectRules(policy);
     const permitCount = allRules.filter(r => r.effect !== 'Deny').length;
     const denyCount   = allRules.filter(r => r.effect === 'Deny').length;
     const shortId     = policy.policyId.split(':').pop();
@@ -516,7 +558,7 @@ const TreeRenderer = (() => {
     html += renderAlgo(policy.algorithm);
     html += `<span style="font-size:11px;color:#9e9e9e">XACML&nbsp;${policy.version}</span>`;
     if (policy.rootElement === 'PolicySet') {
-      html += `<span style="font-size:10px;color:#7b1fa2;border:1px solid #ce93d8;border-radius:3px;padding:1px 5px;font-weight:700">PolicySet</span>`;
+      html += policySetBadge();
     }
     html += `</div>`;
     html += `<span class="acc-chevron open">&#x25B6;</span>`;
@@ -528,17 +570,14 @@ const TreeRenderer = (() => {
 
     // Summary box
     html += renderSummaryBox(policy);
+    html += renderNotRepresented(policy);
 
     // Policy-level target
-    if (policy.target) {
-      const t = policy.target;
-      const hasContent = (t.subjects || []).length + (t.resources || []).length + (t.actions || []).length > 0;
-      if (hasContent) {
-        html += `<div class="policy-target">`;
-        html += `<div class="section-label">${esc(I18n.t('renderer.policyTarget'))}</div>`;
-        html += renderTarget(policy.target);
-        html += `</div>`;
-      }
+    if (hasTargetContent(policy.target)) {
+      html += `<div class="policy-target">`;
+      html += `<div class="section-label">${esc(I18n.t('renderer.policyTarget'))}</div>`;
+      html += renderTarget(policy.target);
+      html += `</div>`;
     }
 
     // Expand/collapse buttons

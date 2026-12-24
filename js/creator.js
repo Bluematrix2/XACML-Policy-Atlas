@@ -20,38 +20,15 @@ import {
   MATCH_DATATYPE_OPTIONS,
   ATTR_ID_OPTIONS,
 } from './constants.js';
-import { sanitizePolicy, sanitizePolicySet, normalizeEffect } from './policy-model.js';
-
-
-// Zuordnung DataType → passende XACML „one-and-only"-Bag-Funktion.
-// Wird beim XML-Export als Wrapper-Apply für den ersten Argument-Designator einer Condition benötigt,
-// da XACML verlangt, dass Bag-Attribute auf einen Einzelwert reduziert werden.
-const ONE_AND_ONLY_FN = {
-  'http://www.w3.org/2001/XMLSchema#string':   'urn:oasis:names:tc:xacml:1.0:function:string-one-and-only',
-  'http://www.w3.org/2001/XMLSchema#integer':  'urn:oasis:names:tc:xacml:1.0:function:integer-one-and-only',
-  'http://www.w3.org/2001/XMLSchema#boolean':  'urn:oasis:names:tc:xacml:1.0:function:boolean-one-and-only',
-  'http://www.w3.org/2001/XMLSchema#anyURI':   'urn:oasis:names:tc:xacml:1.0:function:anyURI-one-and-only',
-  'http://www.w3.org/2001/XMLSchema#date':     'urn:oasis:names:tc:xacml:1.0:function:date-one-and-only',
-  'http://www.w3.org/2001/XMLSchema#dateTime': 'urn:oasis:names:tc:xacml:1.0:function:dateTime-one-and-only',
-};
-
-// XACML-Namespace-URIs für den XML-Export — Auswahl erfolgt über _state.policy.version
-const XACML_NS = {
-  '2.0': 'urn:oasis:names:tc:xacml:2.0:policy:schema:os',
-  '3.0': 'urn:oasis:names:tc:xacml:3.0:core:schema:wd-17',
-};
-
-const MATCH_ID_STR_EQ  = 'urn:oasis:names:tc:xacml:1.0:function:string-equal';
-const DATA_TYPE_STRING  = 'http://www.w3.org/2001/XMLSchema#string';
-const DEFAULT_ATTR_IDS = {
-  subject:  'urn:oasis:names:tc:xacml:1.0:subject:subject-id',
-  resource: 'urn:oasis:names:tc:xacml:1.0:resource:resource-id',
-  action:   'urn:oasis:names:tc:xacml:1.0:action:action-id',
-};
-
+import {
+  sanitizePolicy, sanitizePolicySet, matchHasValue, activeGroups, matchValueText,
+  effectiveMatchId, effectiveDataType, exprText, shortName,
+} from './policy-model.js';
+import { NotExpressibleError, policyXml, policySetXml } from './xacml-xml.js';
+import { importPolicy } from './policy-import.js';
 
 const SESSION_KEY       = 'xacml-creator-state';
-const SESSION_MAX_BYTES = 524288; // 512 KB
+const SESSION_MAX_BYTES = 2 * 1024 * 1024;
 
 const CREATOR_TAB_KEY = 'xacml-creator-tab';
 
@@ -91,6 +68,7 @@ const PolicyCreator = (() => {
       cvCode:       '',
       cvCodeSystem: '',
       iiRoot:       '',
+      mustBePresent: false,
     };
   }
 
@@ -153,37 +131,18 @@ const PolicyCreator = (() => {
 
   let _state = _loadState();
 
-  function _defaultPsPolicy() {
-    return {
-      id: '',
-      version: '2.0',
-      description: '',
-      combiningAlg: COMBINING_ALGS[0].value,
-      target: _defaultTarget(),
-      rules: [],
-    };
+  function _defaultPolicy() {
+    return sanitizePolicy({ combiningAlg: COMBINING_ALGS[0].value, target: _defaultTarget(), rules: [] });
   }
 
   function _defaultState() {
     return {
       step: 1,
       rootType: 'Policy',
-      policy: {
-        id: '',
-        version: '2.0',
-        description: '',
-        combiningAlg: COMBINING_ALGS[0].value,
-        target: _defaultTarget(),
-        rules: []
-      },
-      policySet: {
-        id: '',
-        version: '2.0',
-        description: '',
-        combiningAlg: PS_COMBINING_ALGS[0].value,
-        target: _defaultTarget(),
-        policies: [],
-      },
+      policy: _defaultPolicy(),
+      policySet: sanitizePolicySet({
+        combiningAlg: PS_COMBINING_ALGS[0].value, target: _defaultTarget(), policies: [],
+      }),
     };
   }
 
@@ -228,268 +187,35 @@ const PolicyCreator = (() => {
   function _saveState() {
     try {
       const json = JSON.stringify(_state);
-      if (json.length > SESSION_MAX_BYTES) return;
+      if (json.length > SESSION_MAX_BYTES) throw new Error('Too large');
       sessionStorage.setItem(SESSION_KEY, json);
-    } catch { /* ignore */ }
+    } catch {
+      // Lieber nichts wiederherstellen als einen veralteten Stand
+      sessionStorage.removeItem(SESSION_KEY);
+    }
   }
 
   // ── XML Generation ─────────────────────────────────────────────────────
 
-  function _escXml(str) {
-    return String(str || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
-  function _generatePolicyXml(p, ver, indent, includeNs) {
-    const pid  = _escXml(p.id || 'neue-policy');
-    const alg  = _escXml(p.combiningAlg || COMBINING_ALGS[0].value);
-    const ns   = XACML_NS[ver] || XACML_NS['3.0'];
-    const i1   = indent + '  ';   // inside policy
-    const i2   = indent + '    '; // inside rule
-
-    const nsAttr = includeNs ? ` xmlns="${ns}"` : '';
-    let xml = `${indent}<Policy${nsAttr}\n`;
-    xml += `${indent}        PolicyId="${pid}"\n`;
-    xml += `${indent}        RuleCombiningAlgId="${alg}"\n`;
-    xml += `${indent}        Version="1.0">\n`;
-
-    if (p.description && p.description.trim()) {
-      xml += `\n${i1}<Description>${_escXml(p.description)}</Description>\n`;
-    }
-
-    const pTargetXml = ver === '2.0' ? _targetXml20(p.target, i1) : _targetXml30(p.target, i1);
-    if (pTargetXml) xml += '\n' + pTargetXml + '\n';
-
-    if (!p.rules || p.rules.length === 0) {
-      xml += `\n${i1}<!-- ${I18n.t('creator.rules.empty').replace(/[<>]/g, '')} -->\n`;
-    } else {
-      for (const r of p.rules) {
-        xml += `\n${i1}<Rule Effect="${_escXml(r.effect)}" RuleId="${_escXml(r.id)}">\n`;
-        if (r.description && r.description.trim()) {
-          xml += `${i2}<Description>${_escXml(r.description)}</Description>\n`;
-        }
-        const targetXml = ver === '2.0' ? _targetXml20(r.target, i2) : _targetXml30(r.target, i2);
-        if (targetXml) xml += targetXml + '\n';
-        const condXml = _conditionXml(r.conditions, r.conditionOp, ver, i2);
-        if (condXml) xml += condXml + '\n';
-        xml += `${i1}</Rule>\n`;
-      }
-    }
-
-    xml += `\n${indent}</Policy>`;
-    return xml;
-  }
-
-  function _generatePolicySetXml() {
-    const ps  = _state.policySet;
-    const ver = ps.version === '2.0' ? '2.0' : '3.0';
-    const ns  = XACML_NS[ver];
-    const pid = _escXml(ps.id || 'neue-policyset');
-    const alg = _escXml(ps.combiningAlg || PS_COMBINING_ALGS[0].value);
-
-    let xml = `<PolicySet xmlns="${ns}"\n`;
-    xml += `           PolicySetId="${pid}"\n`;
-    xml += `           PolicyCombiningAlgId="${alg}"\n`;
-    xml += `           Version="1.0">\n`;
-
-    if (ps.description && ps.description.trim()) {
-      xml += `\n  <Description>${_escXml(ps.description)}</Description>\n`;
-    }
-
-    const psTargetXml = ver === '2.0' ? _targetXml20(ps.target, '  ') : _targetXml30(ps.target, '  ');
-    if (psTargetXml) xml += '\n' + psTargetXml + '\n';
-
-    if (!ps.policies || ps.policies.length === 0) {
-      xml += `\n  <!-- Keine eingebetteten Policies -->\n`;
-    } else {
-      for (const p of ps.policies) {
-        const pVer = p.version === '2.0' ? '2.0' : '3.0';
-        xml += '\n' + _generatePolicyXml(p, pVer, '  ', false) + '\n';
-      }
-    }
-
-    xml += `\n</PolicySet>`;
-    return xml;
-  }
-
+  // Wirft NotExpressibleError, wenn die gewählte XACML-Version den Inhalt nicht ausdrücken kann.
   function _generateXml() {
-    if (_state.rootType === 'PolicySet') return _generatePolicySetXml();
-    const p   = _state.policy;
-    const ver = p.version === '2.0' ? '2.0' : '3.0';
-    return _generatePolicyXml(p, ver, '', true);
+    return _state.rootType === 'PolicySet'
+      ? policySetXml(_state.policySet, _state.policySet.version)
+      : policyXml(_state.policy, _state.policy.version);
   }
 
-  function _matchHasValue(m) {
-    const vt = m.valueType || 'simple';
-    if (vt === 'cv') return (m.cvCode || '').trim() !== '' || (m.cvCodeSystem || '').trim() !== '';
-    if (vt === 'ii') return (m.iiRoot || '').trim() !== '';
-    return (m.value || '').trim() !== '';
-  }
-
-  function _matchValueXml(m, ind) {
-    const dt = _escXml(m.dataType || DATA_TYPE_STRING);
-    const vt = m.valueType || 'simple';
-    if (vt === 'cv') {
-      return `${ind}<AttributeValue DataType="${dt}"><CodedValue xmlns="urn:hl7-org:v3" code="${_escXml(m.cvCode || '')}" codeSystem="${_escXml(m.cvCodeSystem || '')}" /></AttributeValue>`;
-    }
-    if (vt === 'ii') {
-      return `${ind}<AttributeValue DataType="${dt}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><InstanceIdentifier xmlns="urn:hl7-org:v3" xsi:type="II" root="${_escXml(m.iiRoot || '')}" /></AttributeValue>`;
-    }
-    return `${ind}<AttributeValue DataType="${dt}">${_escXml((m.value || '').trim())}</AttributeValue>`;
-  }
-
-  function _targetXml20(target, ind) {
-    if (!target || !Array.isArray(target.groups)) return '';
-    const allMatches = target.groups.flatMap(g => g.matches.filter(_matchHasValue));
-    if (!allMatches.length) return '';
-    const i1 = ind, i2 = ind + '  ', i3 = ind + '    ', i4 = ind + '      ';
-    const CAT_META = {
-      subject:  { wrap: 'Subjects',  inner: 'Subject',  match: 'SubjectMatch',  des: 'SubjectAttributeDesignator' },
-      resource: { wrap: 'Resources', inner: 'Resource', match: 'ResourceMatch', des: 'ResourceAttributeDesignator' },
-      action:   { wrap: 'Actions',   inner: 'Action',   match: 'ActionMatch',   des: 'ActionAttributeDesignator' },
-    };
-    const bycat = { subject: [], resource: [], action: [] };
-    for (const m of allMatches) if (bycat[m.cat]) bycat[m.cat].push(m);
-    const catParts = [];
-    for (const cat of ['subject', 'resource', 'action']) {
-      const ms = bycat[cat];
-      if (!ms.length) continue;
-      const meta = CAT_META[cat];
-      const innerHtml = ms.map(m => {
-        const aid  = _escXml(m.attributeId || DEFAULT_ATTR_IDS[cat]);
-        const mId  = _escXml(m.matchId || MATCH_ID_STR_EQ);
-        const mDt  = _escXml(m.dataType || DATA_TYPE_STRING);
-        return `${i2}<${meta.inner}>\n` +
-               `${i3}<${meta.match} MatchId="${mId}">\n` +
-               _matchValueXml(m, i4) + '\n' +
-               `${i4}<${meta.des} AttributeId="${aid}" DataType="${mDt}"/>\n` +
-               `${i3}</${meta.match}>\n` +
-               `${i2}</${meta.inner}>`;
-      }).join('\n');
-      catParts.push(`${i1}<${meta.wrap}>\n${innerHtml}\n${i1}</${meta.wrap}>`);
-    }
-    if (!catParts.length) return '';
-    return `${ind}<Target>\n${catParts.join('\n')}\n${ind}</Target>`;
-  }
-
-  function _targetXml30(target, ind) {
-    if (!target || !Array.isArray(target.groups)) return '';
-    const activeGroups = target.groups.filter(g => g.matches.some(_matchHasValue));
-    if (!activeGroups.length) return '';
-    const i1 = ind + '  ', i2 = ind + '    ', i3 = ind + '      ', i4 = ind + '        ';
-    const CAT_URI = {
-      subject:  'urn:oasis:names:tc:xacml:1.0:subject-category:access-subject',
-      resource: 'urn:oasis:names:tc:xacml:3.0:attribute-category:resource',
-      action:   'urn:oasis:names:tc:xacml:3.0:attribute-category:action',
-    };
-    const matchXml = m => {
-      const aid  = _escXml(m.attributeId || DEFAULT_ATTR_IDS[m.cat]);
-      const catU = _escXml(CAT_URI[m.cat] || CAT_URI.subject);
-      const mId  = _escXml(m.matchId || MATCH_ID_STR_EQ);
-      const mDt  = _escXml(m.dataType || DATA_TYPE_STRING);
-      return `${i3}<Match MatchId="${mId}">\n` +
-             _matchValueXml(m, i4) + '\n' +
-             `${i4}<AttributeDesignator Category="${catU}" AttributeId="${aid}" DataType="${mDt}" MustBePresent="false"/>\n` +
-             `${i3}</Match>`;
-    };
-    const allOfs = activeGroups.map(g => {
-      const lines = g.matches.filter(_matchHasValue).map(matchXml).join('\n');
-      return `${i2}<AllOf>\n${lines}\n${i2}</AllOf>`;
-    }).join('\n');
-    return `${ind}<Target>\n${i1}<AnyOf>\n${allOfs}\n${i1}</AnyOf>\n${ind}</Target>`;
-  }
-
-  // ── Condition XML & HTML ────────────────────────────────────────────────
-
-  const _COND_DES_TAG = {
-    'urn:oasis:names:tc:xacml:1.0:subject-category:access-subject': 'SubjectAttributeDesignator',
-    'urn:oasis:names:tc:xacml:3.0:attribute-category:resource':     'ResourceAttributeDesignator',
-    'urn:oasis:names:tc:xacml:3.0:attribute-category:action':       'ActionAttributeDesignator',
-  };
-
-  function _condFnId(c) {
-    return c.functionId === '__custom__' ? (c.functionCustom || '') : c.functionId;
-  }
-
-  // Generates the inner <Apply> block for a single condition (without <Condition> wrapper)
-  function _condApplyBlock20(c, ind) {
-    const fnId = _condFnId(c);
-    if (!fnId || !fnId.trim()) return '';
-    const i1 = ind + '  ', i2 = ind + '    ';
-    const attrId = _escXml(c.arg1AttrId || '');
-    const oaoFn  = ONE_AND_ONLY_FN[c.arg1DataType] || ONE_AND_ONLY_FN[CONDITION_DATA_TYPES[0].value];
-    const desTag = _COND_DES_TAG[c.arg1Cat] || 'SubjectAttributeDesignator';
-    return `${ind}<Apply FunctionId="${_escXml(fnId)}">\n` +
-           `${i1}<Apply FunctionId="${_escXml(oaoFn)}">\n` +
-           `${i2}<${desTag} AttributeId="${attrId}" DataType="${_escXml(c.arg1DataType)}" MustBePresent="false"/>\n` +
-           `${i1}</Apply>\n` +
-           `${i1}<AttributeValue DataType="${_escXml(c.arg2DataType)}">${_escXml(c.arg2Value)}</AttributeValue>\n` +
-           `${ind}</Apply>`;
-  }
-
-  function _condApplyBlock30(c, ind) {
-    const fnId = _condFnId(c);
-    if (!fnId || !fnId.trim()) return '';
-    const i1 = ind + '  ', i2 = ind + '    ';
-    const attrId = _escXml(c.arg1AttrId || '');
-    const oaoFn  = ONE_AND_ONLY_FN[c.arg1DataType] || ONE_AND_ONLY_FN[CONDITION_DATA_TYPES[0].value];
-    return `${ind}<Apply FunctionId="${_escXml(fnId)}">\n` +
-           `${i1}<Apply FunctionId="${_escXml(oaoFn)}">\n` +
-           `${i2}<AttributeDesignator Category="${_escXml(c.arg1Cat)}" AttributeId="${attrId}" DataType="${_escXml(c.arg1DataType)}" MustBePresent="false"/>\n` +
-           `${i1}</Apply>\n` +
-           `${i1}<AttributeValue DataType="${_escXml(c.arg2DataType)}">${_escXml(c.arg2Value)}</AttributeValue>\n` +
-           `${ind}</Apply>`;
-  }
-
-  function _conditionXml(conditions, conditionOp, ver, ind) {
-    if (!conditions || conditions.length === 0) return '';
-    const active = conditions.filter(c => (_condFnId(c) || '').trim());
-    if (!active.length) return '';
-    const i1 = ind + '  ', i2 = ind + '    ';
-
-    if (active.length === 1) {
-      const c    = active[0];
-      const fnId = _escXml(_condFnId(c));
-      const attrId = _escXml(c.arg1AttrId || '');
-      const oaoFn  = ONE_AND_ONLY_FN[c.arg1DataType] || ONE_AND_ONLY_FN[CONDITION_DATA_TYPES[0].value];
-      if (ver === '2.0') {
-        const desTag = _COND_DES_TAG[c.arg1Cat] || 'SubjectAttributeDesignator';
-        return `${ind}<Condition FunctionId="${fnId}">\n` +
-               `${i1}<Apply FunctionId="${_escXml(oaoFn)}">\n` +
-               `${i2}<${desTag} AttributeId="${attrId}" DataType="${_escXml(c.arg1DataType)}" MustBePresent="false"/>\n` +
-               `${i1}</Apply>\n` +
-               `${i1}<AttributeValue DataType="${_escXml(c.arg2DataType)}">${_escXml(c.arg2Value)}</AttributeValue>\n` +
-               `${ind}</Condition>`;
-      } else {
-        return `${ind}<Condition>\n` +
-               `${i1}<Apply FunctionId="${fnId}">\n` +
-               `${i2}<Apply FunctionId="${_escXml(oaoFn)}">\n` +
-               `${i2}  <AttributeDesignator Category="${_escXml(c.arg1Cat)}" AttributeId="${attrId}" DataType="${_escXml(c.arg1DataType)}" MustBePresent="false"/>\n` +
-               `${i2}</Apply>\n` +
-               `${i2}<AttributeValue DataType="${_escXml(c.arg2DataType)}">${_escXml(c.arg2Value)}</AttributeValue>\n` +
-               `${i1}</Apply>\n` +
-               `${ind}</Condition>`;
-      }
-    }
-
-    // Multiple conditions: wrap in AND / OR Apply
-    const combineFn = conditionOp === 'OR'
-      ? 'urn:oasis:names:tc:xacml:1.0:function:or'
-      : 'urn:oasis:names:tc:xacml:1.0:function:and';
-
-    if (ver === '2.0') {
-      const blocks = active.map(c => _condApplyBlock20(c, i2)).filter(Boolean).join('\n');
-      if (!blocks) return '';
-      return `${ind}<Condition FunctionId="${_escXml(combineFn)}">\n${blocks}\n${ind}</Condition>`;
-    } else {
-      const blocks = active.map(c => _condApplyBlock30(c, i2)).filter(Boolean).join('\n');
-      if (!blocks) return '';
-      return `${ind}<Condition>\n${i1}<Apply FunctionId="${_escXml(combineFn)}">\n${blocks}\n${i1}</Apply>\n${ind}</Condition>`;
+  // XML oder null. onError erhält dann die Meldung für die Oberfläche.
+  function _xmlOrReport(onError = alert) {
+    try {
+      return _generateXml();
+    } catch (e) {
+      if (!(e instanceof NotExpressibleError)) throw e;
+      onError(I18n.t(e.messageKey));
+      return null;
     }
   }
+
+  // ── Condition HTML ──────────────────────────────────────────────────────
 
   function _condIdxFrom(el, key) {
     return el.dataset[key] !== undefined ? parseInt(el.dataset[key], 10) : undefined;
@@ -630,8 +356,18 @@ const PolicyCreator = (() => {
     const conditions  = rule.conditions || [];
     const conditionOp = rule.conditionOp || 'AND';
 
+    const exprHtml = rule.conditionExpr
+      ? `<div class="policy-notice">
+          <button class="creator-condition-remove" data-action="remove-condition-expr" ${sa}
+                  title="${esc(I18n.t('creator.condition.remove.title'))}"
+                  aria-label="${esc(I18n.t('creator.condition.remove.aria'))}">&#x2715;</button>
+          ${esc(I18n.t('creator.condition.expr'))}<br><code>${esc(exprText(rule.conditionExpr))}</code>
+        </div>`
+      : '';
+
     if (conditions.length === 0) {
       return `<div class="creator-condition-section">
+        ${exprHtml}
         <button class="creator-add-condition-btn" data-action="add-condition" ${sa}>
           ${esc(I18n.t('creator.condition.add'))}
         </button>
@@ -653,6 +389,7 @@ const PolicyCreator = (() => {
     ).join('');
 
     return `<div class="creator-condition-section creator-condition-active">
+      ${exprHtml}
       <div class="creator-condition-hdr">
         <span class="creator-condition-title">${esc(I18n.t('creator.condition.title'))}</span>
         ${opToggle}
@@ -727,6 +464,7 @@ const PolicyCreator = (() => {
           <button class="creator-mode-tab${isSim   ? ' active' : ''}" data-action="creator-tab" data-tab="sim"
                   id="creator-tab-sim">&#x1F9EA; ${esc(I18n.t('creator.tab.sim'))}</button>
         </div>
+        <div class="policy-notice" id="creator-mode-notice" style="display:none"></div>
         <div class="creator-main${isNode ? ' node-mode' : isSim ? ' sim-mode' : ''}" id="creator-main">
           <div class="creator-left" id="creator-form-editor-wrap"${isNode || isSim ? ' style="display:none"' : ''}>
             <div class="creator-steps" id="creator-steps"></div>
@@ -766,6 +504,8 @@ const PolicyCreator = (() => {
     container.addEventListener('input',  _handleInput);
     container.addEventListener('change', _handleChange);
 
+    _updateModeNotice();
+
     // Initialise the active editor immediately
     if (isNode) {
       _initNodeEditor();
@@ -782,24 +522,31 @@ const PolicyCreator = (() => {
       _nodeEditorReady = true;
       const restored = NodeEditor.init(area, _onNodePolicyChange, _download, {
         hasWork:  _hasWork,
-        onAccept: () => { _state.rootType = 'Policy'; _state.policy = _defaultState().policy; },
+        onAccept: () => { _state.rootType = 'Policy'; _state.policy = _defaultPolicy(); },
+        isCurrent: policy => !_hasWork() || _sameData(policy, _state.policy),
       });
       // If state was restored from sessionStorage, skip setPolicy (would overwrite layout).
       // Otherwise build the canvas from current form state.
       if (!restored && _state.rootType === 'Policy') {
         NodeEditor.setPolicy(_state.policy);
       }
-    } else if (_state.rootType === 'Policy') {
-      // Tab switch: always sync latest form state into the node editor
+    } else if (_state.rootType === 'Policy' && !NodeEditor.matches(_state.policy)) {
+      // Tab switch: sync latest form state into the node editor. Unchanged data keeps its layout.
       NodeEditor.setPolicy(_state.policy);
     }
   }
 
   // true, wenn der Creator mehr enthält als den leeren Anfangszustand
   function _hasWork() {
-    const { step: _s,  ...current } = _state;
-    const { step: _s2, ...empty }   = _defaultState();
-    return JSON.stringify(current) !== JSON.stringify(empty);
+    const empty = _defaultState();
+    return _state.rootType !== empty.rootType
+        || !_sameData(_state.policy, empty.policy)
+        || !_sameData(_state.policySet, empty.policySet);
+  }
+
+  function _sameData(a, b) {
+    const sanitize = p => (p.policies ? sanitizePolicySet(p) : sanitizePolicy(p));
+    return JSON.stringify(sanitize(a)) === JSON.stringify(sanitize(b));
   }
 
   function _initSimulator() {
@@ -808,7 +555,7 @@ const PolicyCreator = (() => {
     // PolicySimulator.init handles re-entry gracefully (preserves result across switches)
     PolicySimulator.init(
       wrap,
-      () => _state.policy,   // getPolicy callback — always returns latest state
+      () => (_state.rootType === 'Policy' ? _state.policy : null), // PolicySets kann der Simulator nicht auswerten
       () => NodeEditor,      // getNodeEditor callback — for trace highlighting
     );
     _simInitialized = true;
@@ -816,21 +563,22 @@ const PolicyCreator = (() => {
 
   function _onNodePolicyChange(policy) {
     if (_state.rootType !== 'Policy') return;
-    // Merge node-editor-produced policy back into form state
-    // Preserve fields not managed by node editor (version, _nodeLayout)
-    _state.policy = Object.assign({}, _state.policy, {
-      id:           policy.id,
-      description:  policy.description,
-      combiningAlg: policy.combiningAlg,
-      rules:        policy.rules,
-      target:       policy.target,
-    });
+    _state.policy = policy; // enthält alle Felder, siehe node-graph.js
     _saveState();
     _schedulePreview();
   }
 
+  // Node-Editor und Simulator arbeiten nur mit einer einzelnen Policy
+  function _updateModeNotice(tab = _creatorTab) {
+    const el = document.getElementById('creator-mode-notice');
+    if (!el) return;
+    el.style.display = _state.rootType === 'PolicySet' && tab !== 'form' ? '' : 'none';
+    el.textContent   = I18n.t('creator.ps.formOnly');
+  }
+
   function _switchCreatorTab(tab) {
     if (tab === _creatorTab) return;
+    _updateModeNotice(tab);
 
     // Clear trace highlights when leaving simulator
     if (_creatorTab === 'sim') NodeEditor.clearTrace();
@@ -1010,12 +758,24 @@ const PolicyCreator = (() => {
 
   // ── Step 2: Basis-Info ─────────────────────────────────────────────────
 
+  // Ein Algorithmus außerhalb der Liste (z. B. aus einer importierten Policy) bleibt auswählbar.
+  function _algLabel(algs, value) {
+    const alg = algs.find(a => a.value === value);
+    return alg ? I18n.t(alg.labelKey) : shortName(value);
+  }
+
+  function _algOptionsHtml(algs, current) {
+    const values = algs.map(a => a.value);
+    if (current && !values.includes(current)) values.push(current);
+    return values.map(v =>
+      `<option value="${esc(v)}"${v === current ? ' selected' : ''}>${esc(_algLabel(algs, v))}</option>`
+    ).join('');
+  }
+
   function _step2Html() {
     if (_state.rootType === 'PolicySet') return _psStep2Html();
     const p = _state.policy;
-    const algOptions = COMBINING_ALGS.map(a =>
-      `<option value="${esc(a.value)}"${p.combiningAlg === a.value ? ' selected' : ''}>${esc(I18n.t(a.labelKey))}</option>`
-    ).join('');
+    const algOptions = _algOptionsHtml(COMBINING_ALGS, p.combiningAlg);
 
     return `
       <div class="creator-step-content">
@@ -1114,7 +874,7 @@ const PolicyCreator = (() => {
     // Advanced: MatchId
     const isCustomMatchId = m.matchId && !MATCH_ID_OPTIONS.find(o => o.value === m.matchId);
     const matchIdOpts =
-      `<option value=""${!m.matchId ? ' selected' : ''}>${esc(I18n.t('creator.target.matchId.default'))}</option>` +
+      `<option value=""${!m.matchId ? ' selected' : ''}>${esc(I18n.t('creator.target.matchId.default', { name: shortName(effectiveMatchId({ valueType: m.valueType })) }))}</option>` +
       MATCH_ID_OPTIONS.map(o =>
         `<option value="${esc(o.value)}"${!isCustomMatchId && m.matchId === o.value ? ' selected' : ''}>${esc(o.label)}</option>`
       ).join('') +
@@ -1123,7 +883,7 @@ const PolicyCreator = (() => {
     // Advanced: DataType
     const isCustomDataType = m.dataType && !MATCH_DATATYPE_OPTIONS.find(o => o.value === m.dataType);
     const dataTypeOpts =
-      `<option value=""${!m.dataType ? ' selected' : ''}>${esc(I18n.t('creator.target.dataType.default'))}</option>` +
+      `<option value=""${!m.dataType ? ' selected' : ''}>${esc(I18n.t('creator.target.dataType.default', { name: shortName(effectiveDataType({ valueType: m.valueType })) }))}</option>` +
       MATCH_DATATYPE_OPTIONS.map(o =>
         `<option value="${esc(o.value)}"${!isCustomDataType && m.dataType === o.value ? ' selected' : ''}>${esc(o.label)}</option>`
       ).join('') +
@@ -1150,7 +910,7 @@ const PolicyCreator = (() => {
         ` placeholder="${esc(I18n.t(`creator.target.value.ph.${m.cat}`))}" value="${esc(m.value)}" autocomplete="off">`;
     }
 
-    const hasAdv = !!(m.matchId || m.dataType || (m.valueType && m.valueType !== 'simple'));
+    const hasAdv = !!(m.matchId || m.dataType || (m.valueType && m.valueType !== 'simple') || m.mustBePresent);
 
     return `<div class="creator-target-match-wrap">
       <div class="creator-target-row" data-match-idx="${mi}">
@@ -1194,6 +954,11 @@ const PolicyCreator = (() => {
                    value="${esc(isCustomDataType ? m.dataType : '')}" autocomplete="off"
                    style="${isCustomDataType ? '' : 'display:none'}">
           </div>
+        </div>
+        <div class="creator-target-adv-row">
+          <label class="creator-label creator-condition-label">MustBePresent
+            <input type="checkbox" ${sa} data-group-idx="${gi}" data-match-idx="${mi}" data-match-prop="mustBePresent"${m.mustBePresent ? ' checked' : ''}>
+          </label>
         </div>
       </div>
     </div>`;
@@ -1302,27 +1067,23 @@ const PolicyCreator = (() => {
 
   // ── Step 4: Review ─────────────────────────────────────────────────────
 
+  function _targetSummary(target) {
+    return activeGroups(target).map(g =>
+      g.matches.filter(matchHasValue).map(m => `${I18n.t(`creator.target.${m.cat}`)}: ${matchValueText(m)}`).join(' & ')
+    ).join(` ${I18n.t('creator.target.op.or')} `);
+  }
+
   function _step4Html() {
     if (_state.rootType === 'PolicySet') return _psStep4Html();
     const p   = _state.policy;
-    const alg = COMBINING_ALGS.find(a => a.value === p.combiningAlg);
-    const algLabel = alg ? I18n.t(alg.labelKey) : p.combiningAlg;
+    const algLabel = _algLabel(COMBINING_ALGS, p.combiningAlg);
 
     const ruleRows = p.rules.map(r => {
-      const targetParts = [];
-      if (r.target && Array.isArray(r.target.groups)) {
-        r.target.groups.forEach((g, gi) => {
-          const active = g.matches.filter(m => m.value.trim());
-          if (!active.length) return;
-          const parts = active.map(m => `${I18n.t(`creator.target.${m.cat}`)}: ${m.value.trim()}`).join(' & ');
-          targetParts.push(gi > 0 ? `${I18n.t('creator.target.op.or')} ${parts}` : parts);
-        });
-      }
       return `<tr>
         <td>${esc(r.id)}</td>
         <td><span class="rule-effect-badge ${r.effect === 'Permit' ? 'permit' : 'deny'}">${esc(r.effect)}</span></td>
         <td>${esc(r.description || '\u2014')}</td>
-        <td>${esc(targetParts.length ? targetParts.join(', ') : '\u2014')}</td>
+        <td>${esc(_targetSummary(r.target) || '\u2014')}</td>
       </tr>`;
     }).join('');
 
@@ -1350,18 +1111,10 @@ const PolicyCreator = (() => {
               <span class="creator-summary-key">${esc(I18n.t('creator.summary.rules'))}</span>
               <span class="creator-summary-val">${p.rules.length}</span>
             </div>
-            ${(() => {
-              const pt = p.target;
-              if (!pt || !Array.isArray(pt.groups)) return '';
-              const groupParts = pt.groups.map(g =>
-                g.matches.filter(m => m.value.trim()).map(m => `${I18n.t(`creator.target.${m.cat}`)}: ${m.value.trim()}`).join(' & ')
-              ).filter(s => s);
-              if (!groupParts.length) return '';
-              return `<div class="creator-summary-row">
+            ${_targetSummary(p.target) ? `<div class="creator-summary-row">
               <span class="creator-summary-key">${esc(I18n.t('creator.summary.ptarget'))}</span>
-              <span class="creator-summary-val">${esc(groupParts.join(` ${I18n.t('creator.target.op.or')} `))}</span>
-            </div>`;
-            })()}
+              <span class="creator-summary-val">${esc(_targetSummary(p.target))}</span>
+            </div>` : ''}
           </div>
           ${p.rules.length > 0 ? `
           <table class="creator-rules-table">
@@ -1384,9 +1137,7 @@ const PolicyCreator = (() => {
 
   function _psStep2Html() {
     const ps = _state.policySet;
-    const algOptions = PS_COMBINING_ALGS.map(a =>
-      `<option value="${esc(a.value)}"${ps.combiningAlg === a.value ? ' selected' : ''}>${esc(I18n.t(a.labelKey))}</option>`
-    ).join('');
+    const algOptions = _algOptionsHtml(PS_COMBINING_ALGS, ps.combiningAlg);
     return `
       <div class="creator-step-content">
         <div class="creator-step-hdr">
@@ -1459,16 +1210,12 @@ const PolicyCreator = (() => {
 
   function _psStep4Html() {
     const ps  = _state.policySet;
-    const alg = PS_COMBINING_ALGS.find(a => a.value === ps.combiningAlg);
-    const algLabel = alg ? I18n.t(alg.labelKey) : ps.combiningAlg;
+    const algLabel = _algLabel(PS_COMBINING_ALGS, ps.combiningAlg);
     const policyRows = ps.policies.map(p => {
-      const pAlg = COMBINING_ALGS.find(a => a.value === p.combiningAlg);
-      const pAlgLabel = pAlg ? I18n.t(pAlg.labelKey) : p.combiningAlg;
       return `<tr>
         <td>${esc(p.id || '\u2014')}</td>
-        <td>XACML ${esc(p.version)}</td>
         <td>${p.rules.length}</td>
-        <td>${esc(pAlgLabel)}</td>
+        <td>${esc(_algLabel(COMBINING_ALGS, p.combiningAlg))}</td>
       </tr>`;
     }).join('');
     return `
@@ -1501,7 +1248,6 @@ const PolicyCreator = (() => {
             <thead>
               <tr>
                 <th>${esc(I18n.t('creator.ps.field.id.label'))}</th>
-                <th>${esc(I18n.t('creator.summary.version'))}</th>
                 <th>${esc(I18n.t('creator.summary.rules'))}</th>
                 <th>${esc(I18n.t('creator.summary.alg'))}</th>
               </tr>
@@ -1515,9 +1261,7 @@ const PolicyCreator = (() => {
 
   function _psPolicyCardHtml(p, pi) {
     const n = pi + 1;
-    const algOptions = COMBINING_ALGS.map(a =>
-      `<option value="${esc(a.value)}"${p.combiningAlg === a.value ? ' selected' : ''}>${esc(I18n.t(a.labelKey))}</option>`
-    ).join('');
+    const algOptions = _algOptionsHtml(COMBINING_ALGS, p.combiningAlg);
     const rulesHtml = p.rules.length === 0
       ? `<div class="creator-empty-rules">${esc(I18n.t('creator.rules.empty'))}</div>`
       : p.rules.map((r, ri) => _psRuleCardHtml(r, ri, pi)).join('');
@@ -1549,14 +1293,6 @@ const PolicyCreator = (() => {
                   &#x1F3B2; UUID
                 </button>
               </div>
-            </div>
-            <div class="creator-field creator-field-sm">
-              <label class="creator-label" for="f-ps-policy-ver-${pi}">${esc(I18n.t('creator.field.ver.label'))}</label>
-              <select class="creator-select creator-select-sm" id="f-ps-policy-ver-${pi}"
-                      data-ps-policy-idx="${pi}" data-ps-policy-field="version">
-                <option value="2.0"${p.version === '2.0' ? ' selected' : ''}>XACML 2.0</option>
-                <option value="3.0"${p.version === '3.0' ? ' selected' : ''}>XACML 3.0</option>
-              </select>
             </div>
           </div>
           <div class="creator-field">
@@ -1765,6 +1501,19 @@ const PolicyCreator = (() => {
       );
       return;
     }
+    const removeExprBtn = t.closest('[data-action="remove-condition-expr"]');
+    if (removeExprBtn) {
+      const { condScope } = removeExprBtn.dataset;
+      const rIdx  = _condIdxFrom(removeExprBtn, 'condRuleIdx');
+      const piIdx = _condIdxFrom(removeExprBtn, 'condPsPolicyIdx');
+      const rule  = _getRule(condScope, rIdx, piIdx);
+      if (rule) {
+        rule.conditionExpr = null;
+        _saveState(); _schedulePreview();
+        _reRenderConditionSection(condScope, rIdx, piIdx);
+      }
+      return;
+    }
     const setCondOpBtn = t.closest('[data-action="set-condition-op"]');
     if (setCondOpBtn) {
       _setConditionOp(setCondOpBtn.dataset.condScope, _condIdxFrom(setCondOpBtn, 'condRuleIdx'), setCondOpBtn.dataset.condOp, _condIdxFrom(setCondOpBtn, 'condPsPolicyIdx'));
@@ -1905,7 +1654,7 @@ const PolicyCreator = (() => {
     }
     // Target match text inputs (value, attributeId-custom, matchId-custom, dataType-custom, cvCode, cvCodeSystem, iiRoot)
     const matchPropInp = t.dataset.matchProp;
-    if (matchPropInp !== undefined && t.tagName === 'INPUT') {
+    if (matchPropInp !== undefined && t.tagName === 'INPUT' && t.type !== 'checkbox') {
       const target = _targetFromEl(t);
       const gi = parseInt(t.dataset.groupIdx, 10);
       const mi = parseInt(t.dataset.matchIdx, 10);
@@ -2067,7 +1816,7 @@ const PolicyCreator = (() => {
             if (valInput) valInput.placeholder = I18n.t(`creator.target.value.ph.${t.value}`);
           }
         } else {
-          m[matchProp] = t.value;
+          m[matchProp] = t.type === 'checkbox' ? t.checked : t.value;
         }
         _saveState(); _schedulePreview();
       }
@@ -2152,10 +1901,15 @@ const PolicyCreator = (() => {
   }
 
   function _updatePreview() {
-    const xml    = _generateXml();
     const xmlPre = document.getElementById('creator-xml-pre');
     const vizDiv = document.getElementById('creator-visual-pre');
     if (!xmlPre || !vizDiv) return;
+    const xml = _xmlOrReport(msg => {
+      xmlPre.style.display = 'none';
+      vizDiv.style.display = '';
+      vizDiv.innerHTML = `<div class="policy-notice">${esc(msg)}</div>`;
+    });
+    if (xml === null) return;
 
     if (_previewMode === 'xml') {
       vizDiv.style.display = 'none';
@@ -2193,6 +1947,7 @@ const PolicyCreator = (() => {
   }
 
   function _refresh() {
+    _updateModeNotice();
     _renderStepBar();
     _renderFormStep();
     _renderNav();
@@ -2220,9 +1975,13 @@ const PolicyCreator = (() => {
   // ── Actions ────────────────────────────────────────────────────────────
 
   function _doValidate() {
-    const xml      = _generateXml();
     const resultEl = document.getElementById('creator-val-result');
     if (!resultEl) return;
+    const xml = _xmlOrReport(msg => {
+      resultEl.innerHTML = `<div class="creator-val-row err">${esc(msg)}</div>`;
+      resultEl.style.display = '';
+    });
+    if (xml === null) return;
 
     const parser = new DOMParser();
     const doc    = parser.parseFromString(xml, 'application/xml');
@@ -2258,7 +2017,8 @@ const PolicyCreator = (() => {
   }
 
   function _loadIntoVisualizer() {
-    const xml  = _generateXml();
+    const xml  = _xmlOrReport();
+    if (xml === null) return;
     const name = `creator-${_rootId()}.xml`;
     if (window.App && window.App.loadCreatorXml) {
       window.App.loadCreatorXml(xml, name);
@@ -2266,7 +2026,8 @@ const PolicyCreator = (() => {
   }
 
   function _openInEditor() {
-    const xml  = _generateXml();
+    const xml  = _xmlOrReport();
+    if (xml === null) return;
     const name = `creator-${_rootId()}.xml`;
     if (window.App && window.App.loadCreatorXmlIntoEditor) {
       window.App.loadCreatorXmlIntoEditor(xml, name);
@@ -2274,7 +2035,8 @@ const PolicyCreator = (() => {
   }
 
   function _download() {
-    const xml  = _generateXml();
+    const xml  = _xmlOrReport();
+    if (xml === null) return;
     const ts   = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const name = `xacml-${_rootId()}_${ts}.xml`;
     const blob = new Blob([xml], { type: 'application/xml' });
@@ -2356,99 +2118,44 @@ const PolicyCreator = (() => {
 
   function _loadSamplePolicy() {
     _state.rootType = 'Policy';
-    _state.policy   = _samplePolicyData();
-    _state.step     = 2;   // jump to policy details step
+    _state.policy   = sanitizePolicy(_samplePolicyData());
+    _afterLoad();
+  }
+
+  // Zeigt eine neu geladene Policy an
+  function _afterLoad() {
+    _state.step = 2;   // jump to policy details step
+    _psPolicyCollapsed.clear();
     _saveState();
     NodeEditor.clearSession();
-    if (_nodeEditorReady) NodeEditor.setPolicy(_state.policy);
+    if (_state.rootType === 'PolicySet') {
+      _switchCreatorTab('form');
+    } else if (_nodeEditorReady) {
+      NodeEditor.setPolicy(_state.policy);
+    }
     _refresh();
   }
 
   // ── Load a policy parsed by XACMLParser into the creator ──────────────
 
-  function _parsedTargetToCreatorTarget(parsedTarget) {
-    if (!parsedTarget) return _defaultTarget();
-    const matches = [];
-    const push = (cat, group) => group.forEach(m => matches.push({
-      cat,
-      attributeId:  m.designator?.attributeId || DEFAULT_ATTR_IDS[cat] || '',
-      matchId:      m.matchId      || '',
-      dataType:     m.value?.dataType || '',
-      valueType:    'simple',
-      value:        m.value?.value || '',
-      cvCode: '', cvCodeSystem: '', iiRoot: '',
-    }));
-    (parsedTarget.subjects  || []).forEach(g => push('subject',  g));
-    (parsedTarget.resources || []).forEach(g => push('resource', g));
-    (parsedTarget.actions   || []).forEach(g => push('action',   g));
-    if (matches.length === 0) return _defaultTarget();
-    return { groups: [{ matches }] };
-  }
-
-  function _parsedConditionToCreator(cond) {
-    if (!cond) return null;
-    const args = cond.args || [];
-    const CAT_MAP = {
-      SubjectAttr:  'urn:oasis:names:tc:xacml:1.0:subject-category:access-subject',
-      ResourceAttr: 'urn:oasis:names:tc:xacml:3.0:attribute-category:resource',
-      ActionAttr:   'urn:oasis:names:tc:xacml:3.0:attribute-category:action',
-      EnvAttr:      'urn:oasis:names:tc:xacml:3.0:attribute-category:environment',
-    };
-    let arg1Cat  = CONDITION_CATEGORIES[0].value;
-    let designator = null;
-    let argValue = null;
-    for (const a of args) {
-      if (a.nodeType === 'Apply' && a.args?.[0]) {
-        const d = a.args[0];
-        designator = d;
-        arg1Cat = CAT_MAP[d.nodeType] || arg1Cat;
-      } else if (CAT_MAP[a.nodeType]) {
-        designator = a;
-        arg1Cat = CAT_MAP[a.nodeType];
-      } else if (a.nodeType === 'Value') {
-        argValue = a;
-      }
-    }
-    return {
-      functionId:     cond.functionId || CONDITION_FUNCTIONS[0].value,
-      functionCustom: '',
-      arg1Cat,
-      arg1AttrId:   designator?.attributeId || '',
-      arg1DataType: designator?.dataType || CONDITION_DATA_TYPES[0].value,
-      arg2Value:    argValue?.value || '',
-      arg2DataType: argValue?.dataType || CONDITION_DATA_TYPES[0].value,
-    };
-  }
-
+  // Übernimmt das Ergebnis des XACMLParser. Liefert false, wenn die Policy nicht übernommen wurde:
+  // weil der Creator sie nicht ohne Bedeutungsänderung darstellen kann oder der Benutzer abbricht.
   function _loadFromParsedPolicy(parsedPolicy) {
-    if (!parsedPolicy) return;
-    const policy = {
-      id:          parsedPolicy.policyId    || '',
-      version:     parsedPolicy.version     || '2.0',
-      description: parsedPolicy.description || '',
-      combiningAlg: parsedPolicy.algorithm  || COMBINING_ALGS[0].value,
-      target: _parsedTargetToCreatorTarget(parsedPolicy.target),
-      rules: (parsedPolicy.rules || []).map(r => {
-        const conditions = [];
-        const c = _parsedConditionToCreator(r.condition);
-        if (c) conditions.push(c);
-        return {
-          id:          r.ruleId      || '',
-          effect:      normalizeEffect(r.effect),
-          description: r.description || '',
-          target:      _parsedTargetToCreatorTarget(r.target),
-          conditions,
-          conditionOp: 'AND',
-        };
-      }),
-    };
-    _state.rootType = 'Policy';
-    _state.policy   = policy;
-    _state.step     = 2;
-    _saveState();
-    NodeEditor.clearSession();
-    if (_nodeEditorReady) NodeEditor.setPolicy(_state.policy);
-    _refresh();
+    if (!parsedPolicy) return false;
+    let imported;
+    try {
+      imported = importPolicy(parsedPolicy);
+    } catch (e) {
+      alert(I18n.t('creator.import.blocked', { list: (e.reasons || [e.message]).join('\n') }));
+      return false;
+    }
+    const { rootType, omitted } = imported;
+    if (omitted.length && !confirm(I18n.t('creator.import.omitted', { list: omitted.join('\n') }))) return false;
+    if (rootType === 'PolicySet') _state.policySet = sanitizePolicySet(imported.policySet);
+    else                          _state.policy    = sanitizePolicy(imported.policy);
+    _state.rootType = rootType;
+    _afterLoad();
+    return true;
   }
 
   function _generateUuid() {
@@ -2476,9 +2183,8 @@ const PolicyCreator = (() => {
 
   function _psAddPolicy() {
     const n = _state.policySet.policies.length + 1;
-    _state.policySet.policies.push(_defaultPsPolicy());
+    _state.policySet.policies.push(_defaultPolicy());
     _state.policySet.policies[n - 1].id = `embedded-policy-${n}`;
-    _state.policySet.policies[n - 1].version = _state.policySet.version;
     _saveState();
     _psReRenderPolicies();
     _schedulePreview();
@@ -2602,7 +2308,9 @@ const PolicyCreator = (() => {
 
   function _copyXml() {
     if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(_generateXml()).then(() => {
+    const xml = _xmlOrReport();
+    if (xml === null) return;
+    navigator.clipboard.writeText(xml).then(() => {
       const btn = document.getElementById('creator-copy-btn');
       if (btn) {
         btn.textContent = '\u2713';
