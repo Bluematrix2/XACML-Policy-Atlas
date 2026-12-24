@@ -21,7 +21,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Inject version
         run: |
@@ -59,8 +61,10 @@ jobs:
           : "${FTP_HOST:?Secret FTP_HOST fehlt}"
           : "${FTP_USERNAME:?Secret FTP_USERNAME fehlt}"
           : "${LFTP_PASSWORD:?Secret FTP_PASSWORD fehlt}"
+          # Kein Vorgabewert: "mirror --delete" löscht alles, was im Zielverzeichnis nicht zur Seite gehört.
+          : "${FTP_REMOTE_DIR:?Secret FTP_REMOTE_DIR fehlt}"
           PROTOCOL="${FTP_PROTOCOL:-ftp}"          # ftp (mit TLS) | ftps | sftp
-          REMOTE_DIR="${FTP_REMOTE_DIR:-/}"
+          REMOTE_DIR="${FTP_REMOTE_DIR}"
           PORT_ARG=""
           [ -n "${FTP_PORT:-}" ] && PORT_ARG="-p ${FTP_PORT}"
 
