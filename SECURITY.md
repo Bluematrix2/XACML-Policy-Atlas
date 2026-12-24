@@ -14,6 +14,6 @@ Do not publicly disclose vulnerabilities before they have been reviewed and addr
 
 ## Scope
 
-This tool runs entirely in the browser and does not transmit or store any user data. However, potential issues such as client-side script injection or malicious file handling should still be reported.
+This tool processes policies entirely in the browser and does not upload them (see [PRIVACY.md](PRIVACY.md) for browser storage and usage statistics). However, potential issues such as client-side script injection or malicious file handling should still be reported.
 
 Thank you for helping keep this project secure.
