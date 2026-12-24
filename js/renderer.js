@@ -4,7 +4,7 @@
 //  TREE RENDERER
 // ================================================================
 
-import { esc, isLightColor, lastSegment } from './parser.js';
+import { esc, safeColor, isLightColor, lastSegment } from './parser.js';
 import { LabelMapper, EnforcementMapper } from './mappers.js';
 import { I18n } from './i18n.js';
 
@@ -13,6 +13,11 @@ const TreeRenderer = (() => {
   const FHIR_VERSION   = 'R4';
   // AttributeId, die FHIR-Ressourcentypen identifiziert (erhält Sonderbehandlung: Link + Enforcement-Info)
   const FHIR_ATTR_ID   = 'http://hl7.org/fhir/resource-types';
+
+  // Link zur FHIR-Spezifikation. Der Ressourcentyp stammt aus der Policy.
+  function fhirSpecUrl(type) {
+    return `https://hl7.org/fhir/${esc(encodeURIComponent(type.toLowerCase()))}.html`;
+  }
 
   // ── Logic chips ──
 
@@ -33,7 +38,7 @@ const TreeRenderer = (() => {
   // ── Chip rendering ──
 
   function chipHtml(label, description, uri, color, prefix, attrHint) {
-    const bg = color || FALLBACK_COLOR;
+    const bg = safeColor(color, FALLBACK_COLOR);
     const fg = isLightColor(bg) ? '#212121' : '#ffffff';
     const tooltipParts = [];
     if (attrHint)    tooltipParts.push(`<span class="tooltip-attr">${attrHint}</span>`);
@@ -88,7 +93,7 @@ const TreeRenderer = (() => {
 
     if (isFhir) {
       const enfData = EnforcementMapper.isLoaded() ? EnforcementMapper.lookup(v) : null;
-      let chipColor = e ? (e.color || '#1565c0') : '#1565c0';
+      let chipColor = safeColor(e && e.color, '#1565c0');
       if (enfData) {
         const ac = enfData.primaryControl;
         if (ac === 'public') chipColor = '#9E9E9E';
@@ -105,12 +110,12 @@ const TreeRenderer = (() => {
       tooltipParts.push(`<span class="tooltip-uri">${esc(v)}</span>`);
       tooltipParts.push(`<span class="tooltip-uri" style="color:#80cbc4">${esc(I18n.t('renderer.fhir.spec', { version: FHIR_VERSION }))}</span>`);
       const tooltip = `<span class="tooltip">${tooltipParts.join('<br>')}</span>`;
-      const href = `https://hl7.org/fhir/${esc(v.toLowerCase())}.html`;
+      const href = fhirSpecUrl(v);
       const chip = `<a class="chip fhir-chip" href="${href}" target="_blank" rel="noopener"`
                  + ` style="background:${bg};color:${fg};border-color:${bg}">`
                  + esc(label) + tooltip + `</a>`;
       const info = enfData
-        ? `<span class="enf-info-btn" title="Enforcement-Details: ${esc(v)}" onclick="event.stopPropagation();App.openEnfPanel(${JSON.stringify(v)})">&#x2139;&#xFE0F;</span>`
+        ? `<span class="enf-info-btn" title="Enforcement-Details: ${esc(v)}" data-app="openEnfPanel" data-arg="${esc(v)}">&#x2139;&#xFE0F;</span>`
         : '';
       return chip + info;
     }
@@ -385,7 +390,7 @@ const TreeRenderer = (() => {
         const badge    = readOnly ? 'READ' : 'READ+WRITE';
         const bColor   = readOnly ? '#1565c0' : '#2e7d32';
         return `<span class="summary-chip">`
-             + `<a class="fhir-link" href="https://hl7.org/fhir/${type.toLowerCase()}.html" target="_blank" rel="noopener" title="FHIR ${FHIR_VERSION}: ${esc(type)}">&#x1F517;</a>`
+             + `<a class="fhir-link" href="${fhirSpecUrl(type)}" target="_blank" rel="noopener" title="FHIR ${FHIR_VERSION}: ${esc(type)}">&#x1F517;</a>`
              + ` ${esc(type)}&nbsp;<span style="color:${bColor};font-size:10px;font-weight:700">${badge}</span>`
              + `</span>`;
       };

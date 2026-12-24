@@ -14,6 +14,7 @@ import {
   MATCH_ID_OPTIONS       as NE_MATCH_ID_OPTIONS,
   MATCH_DATATYPE_OPTIONS as NE_MATCH_DATATYPE_OPTIONS,
 } from './constants.js';
+import { requireObject, requireArray, toText, oneOf, EFFECTS, VALUE_TYPES } from './policy-model.js';
 
 const NODE_W      = 230; // Knotenbreite in Canvas-Pixeln — muss mit .ne-node { width: 230px } übereinstimmen
 const PORT_Y      = 26;  // Port-Mittelpunkt Y = top:19px + halbe Port-Höhe (13px)
@@ -35,6 +36,71 @@ const ALLOWED_TARGETS = {
 
 // ── Node color cycle ────────────────────────────────────────────────────
 const NODE_COLORS = ['', 'blue', 'green', 'orange', 'red', 'purple'];
+
+// ── Zulässige Daten je Knotentyp ────────────────────────────────────────
+// Der Graph kann aus einem Share-Link stammen. Übernommen werden nur diese Felder.
+const NODE_TEXT_FIELDS = {
+  policy:    ['name', 'description', 'version', 'combiningAlg'],
+  rule:      ['name', 'description', 'effect'],
+  subject:   ['attrType', 'value', 'matchId', 'dataType', 'valueType', 'cvCode', 'cvCodeSystem', 'iiRoot'],
+  action:    ['attributeId', 'action', 'customAction', 'matchId', 'dataType'],
+  resource:  ['attributeId', 'identifier', 'matchId', 'dataType', 'valueType', 'cvCode', 'cvCodeSystem', 'iiRoot'],
+  condition: ['category', 'attribute', 'functionId', 'functionCustom', 'value', 'logic', 'arg1DataType', 'arg2DataType'],
+  note:      ['text'],
+};
+const NODE_FLAG_FIELDS = { resource: ['wildcard'] };
+const NODE_ENUM_FIELDS = {
+  version:   ['2.0', '3.0'],
+  effect:    EFFECTS,
+  valueType: VALUE_TYPES,
+  logic:     ['AND', 'OR'],
+};
+const MAX_NODES = 5000;
+const MAX_EDGES = 10000;
+
+// Baut aus beliebigen Daten einen gültigen Graphen oder wirft einen Fehler.
+// Ein unvollständig übernommener Graph könnte mehr erlauben als das Original,
+// deshalb wird bei einem Verstoß der ganze Graph abgelehnt.
+function sanitizeGraph(raw) {
+  requireObject(raw, 'graph');
+  const rawNodes = requireArray(raw.nodes, 'nodes');
+  const rawEdges = requireArray(raw.edges || [], 'edges');
+  if (rawNodes.length === 0 || rawNodes.length > MAX_NODES || rawEdges.length > MAX_EDGES) {
+    throw new Error('Invalid graph size');
+  }
+  const checkId = id => {
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw new Error('Invalid id');
+    return id;
+  };
+  const typeById = new Map();
+  const nodes = rawNodes.map(n => {
+    requireObject(n, 'node');
+    const id = checkId(n.id);
+    if (typeById.has(id)) throw new Error('Duplicate node id');
+    if (!Object.hasOwn(ALLOWED_TARGETS, n.type)) throw new Error('Invalid node type');
+    if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) throw new Error('Invalid position');
+    typeById.set(id, n.type);
+
+    const src  = requireObject(n.data || {}, 'node data');
+    const data = { color: NODE_COLORS.includes(src.color) ? src.color : '' };
+    for (const key of NODE_TEXT_FIELDS[n.type]) {
+      if (src[key] === undefined) continue;
+      data[key] = Object.hasOwn(NODE_ENUM_FIELDS, key)
+        ? oneOf(src[key], NODE_ENUM_FIELDS[key], '', key)
+        : toText(src[key]);
+    }
+    for (const key of NODE_FLAG_FIELDS[n.type] || []) data[key] = src[key] === true;
+    if (src._advOpen === true) data._advOpen = true;
+    return { id, type: n.type, x: n.x, y: n.y, data };
+  });
+  const edges = rawEdges.map(e => {
+    requireObject(e, 'edge');
+    const from = typeById.get(e.fromId), to = typeById.get(e.toId);
+    if (!from || !ALLOWED_TARGETS[from].includes(to)) throw new Error('Invalid edge');
+    return { id: checkId(e.id), fromId: e.fromId, toId: e.toId };
+  });
+  return { nodes, edges };
+}
 
 // ── XACML mappings — aligned with form editor ───────────────────────────
 const SUBJECT_ATTR_IDS = {
@@ -107,6 +173,7 @@ const NodeEditor = (() => {
   // ── Callbacks ──
   let _onPolicyChange = null;
   let _onDownload     = null;
+  let _shareHooks     = null; // { hasWork(), onAccept() } — siehe init()
 
   // ── Editor state ──
   let _nodes    = [];
@@ -443,7 +510,7 @@ const NodeEditor = (() => {
         fo.setAttribute('width', 20);
         fo.setAttribute('height', 20);
         fo.style.pointerEvents = 'all';
-        fo.innerHTML = `<button class="ne-edge-del" data-del-edge="${e.id}"
+        fo.innerHTML = `<button class="ne-edge-del" data-del-edge="${esc(e.id)}"
           title="${esc(I18n.t('ne.edge.delete'))}">&#x2715;</button>`;
         _edgesGroup.appendChild(fo);
       }
@@ -486,7 +553,7 @@ const NodeEditor = (() => {
       <span class="ne-node-label">${esc(I18n.t(meta.labelKey))}</span>
       <button class="ne-node-color" data-color-btn="${esc(node.id)}" data-color="${esc(color)}"
         title="${esc(I18n.t('ne.node.color'))}">&#x25CF;</button>
-      ${!isPolicy ? `<button class="ne-node-del" data-del="${node.id}"
+      ${!isPolicy ? `<button class="ne-node-del" data-del="${esc(node.id)}"
         title="${esc(I18n.t('ne.node.delete'))}" aria-label="${esc(I18n.t('ne.node.delete'))}">&#x2715;</button>` : ''}
     `;
     el.appendChild(hdr);
@@ -524,7 +591,7 @@ const NodeEditor = (() => {
 
   function _bodyHtml(node) {
     const d  = node.data;
-    const id = node.id;
+    const id = esc(node.id);
 
     switch (node.type) {
       case 'policy': return `
@@ -1573,20 +1640,25 @@ const NodeEditor = (() => {
 
   // ── Phase 2: Shareable Link ──────────────────────────────────────────
 
+  // Übernimmt den Graphen aus einem Share-Link (#ne=…).
+  // Der Inhalt ist fremd: Er wird geprüft und ersetzt vorhandene Arbeit nur nach Rückfrage.
   function _restoreFromHash() {
+    const hash = location.hash;
+    if (!hash.startsWith('#ne=')) return false;
+    history.replaceState(null, '', location.pathname + location.search);
+    let graph;
     try {
-      const hash = location.hash;
-      if (!hash.startsWith('#ne=')) return false;
-      const encoded = hash.slice(4);
-      const data = JSON.parse(decodeURIComponent(escape(atob(encoded))));
-      if (Array.isArray(data.nodes) && data.nodes.length > 0) {
-        _nodes = data.nodes;
-        _edges = data.edges || [];
-        history.replaceState(null, '', location.pathname + location.search);
-        return true;
-      }
-    } catch (_) {}
-    return false;
+      const bytes = Uint8Array.from(atob(hash.slice(4)), c => c.charCodeAt(0));
+      graph = sanitizeGraph(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
+    } catch (_) {
+      alert(I18n.t('ne.share.invalid'));
+      return false;
+    }
+    if (_shareHooks?.hasWork() && !confirm(I18n.t('ne.share.confirm'))) return false;
+    _nodes = graph.nodes;
+    _edges = graph.edges;
+    _shareHooks?.onAccept();
+    return true;
   }
 
   function _copyShareLink() {
@@ -1824,12 +1896,15 @@ const NodeEditor = (() => {
 
   // ── Public: init ───────────────────────────────────────────────────────
 
-  function init(container, onPolicyChange, onDownload) {
+  // shareHooks.hasWork():  Gibt es im Creator Arbeit, die ein Share-Link ersetzen würde?
+  // shareHooks.onAccept(): Wird aufgerufen, bevor der Graph aus einem Share-Link übernommen wird.
+  function init(container, onPolicyChange, onDownload, shareHooks) {
     destroy();
 
     _wrap           = container;
     _onPolicyChange = onPolicyChange;
     _onDownload     = onDownload || null;
+    _shareHooks     = shareHooks || null;
     _zoom = 1; _panX = INIT_PX; _panY = INIT_PY;
     _history        = [];
     _histIdx        = -1;
@@ -1845,12 +1920,10 @@ const NodeEditor = (() => {
       try {
         const saved = sessionStorage.getItem(NE_SESS_KEY);
         if (saved) {
-          const s = JSON.parse(saved);
-          if (Array.isArray(s.nodes) && s.nodes.length > 0) {
-            _nodes = s.nodes;
-            _edges = s.edges || [];
-            restored = true;
-          }
+          const s = sanitizeGraph(JSON.parse(saved));
+          _nodes = s.nodes;
+          _edges = s.edges;
+          restored = true;
         }
       } catch (_) {}
     }

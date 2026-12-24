@@ -20,6 +20,7 @@ import {
   MATCH_DATATYPE_OPTIONS,
   ATTR_ID_OPTIONS,
 } from './constants.js';
+import { sanitizePolicy, sanitizePolicySet, normalizeEffect } from './policy-model.js';
 
 
 // Zuordnung DataType → passende XACML „one-and-only"-Bag-Funktion.
@@ -212,8 +213,13 @@ const PolicyCreator = (() => {
         } else {
           s.policySet = _defaultState().policySet;
         }
-        if (!s.rootType) s.rootType = 'Policy';
-        return s;
+        const d = _defaultState();
+        return {
+          step:      [1, 2, 3, 4].includes(s.step) ? s.step : 1,
+          rootType:  s.rootType === 'PolicySet' ? 'PolicySet' : 'Policy',
+          policy:    s.policy ? sanitizePolicy(s.policy) : d.policy,
+          policySet: sanitizePolicySet(s.policySet),
+        };
       }
     } catch { /* ignore */ }
     return _defaultState();
@@ -261,7 +267,7 @@ const PolicyCreator = (() => {
       xml += `\n${i1}<!-- ${I18n.t('creator.rules.empty').replace(/[<>]/g, '')} -->\n`;
     } else {
       for (const r of p.rules) {
-        xml += `\n${i1}<Rule Effect="${r.effect}" RuleId="${_escXml(r.id)}">\n`;
+        xml += `\n${i1}<Rule Effect="${_escXml(r.effect)}" RuleId="${_escXml(r.id)}">\n`;
         if (r.description && r.description.trim()) {
           xml += `${i2}<Description>${_escXml(r.description)}</Description>\n`;
         }
@@ -774,7 +780,10 @@ const PolicyCreator = (() => {
     if (!area) return;
     if (!_nodeEditorReady) {
       _nodeEditorReady = true;
-      const restored = NodeEditor.init(area, _onNodePolicyChange, _download);
+      const restored = NodeEditor.init(area, _onNodePolicyChange, _download, {
+        hasWork:  _hasWork,
+        onAccept: () => { _state.rootType = 'Policy'; _state.policy = _defaultState().policy; },
+      });
       // If state was restored from sessionStorage, skip setPolicy (would overwrite layout).
       // Otherwise build the canvas from current form state.
       if (!restored && _state.rootType === 'Policy') {
@@ -784,6 +793,13 @@ const PolicyCreator = (() => {
       // Tab switch: always sync latest form state into the node editor
       NodeEditor.setPolicy(_state.policy);
     }
+  }
+
+  // true, wenn der Creator mehr enthält als den leeren Anfangszustand
+  function _hasWork() {
+    const { step: _s,  ...current } = _state;
+    const { step: _s2, ...empty }   = _defaultState();
+    return JSON.stringify(current) !== JSON.stringify(empty);
   }
 
   function _initSimulator() {
@@ -1304,7 +1320,7 @@ const PolicyCreator = (() => {
       }
       return `<tr>
         <td>${esc(r.id)}</td>
-        <td><span class="rule-effect-badge ${r.effect === 'Permit' ? 'permit' : 'deny'}">${r.effect}</span></td>
+        <td><span class="rule-effect-badge ${r.effect === 'Permit' ? 'permit' : 'deny'}">${esc(r.effect)}</span></td>
         <td>${esc(r.description || '\u2014')}</td>
         <td>${esc(targetParts.length ? targetParts.join(', ') : '\u2014')}</td>
       </tr>`;
@@ -2418,7 +2434,7 @@ const PolicyCreator = (() => {
         if (c) conditions.push(c);
         return {
           id:          r.ruleId      || '',
-          effect:      r.effect      || 'Permit',
+          effect:      normalizeEffect(r.effect),
           description: r.description || '',
           target:      _parsedTargetToCreatorTarget(r.target),
           conditions,
