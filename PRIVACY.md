@@ -15,7 +15,7 @@ A share link of the node editor contains the complete policy in the part of the 
 
 ## Usage statistics
 
-The website contains a script (Umami) that records page views, such as the page address and the referring page, and sends them to `statistics.puschmann.io`. The part of the address after `#` is excluded, so share links are not recorded with their content.
+The website loads a script from `statistics.puschmann.io` (Umami) that records page views, such as the page address and the referring page. The part of the address after `#` is excluded, so share links are not recorded with their content.
 
 ## Recommendation
 
